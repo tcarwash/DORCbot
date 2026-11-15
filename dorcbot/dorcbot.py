@@ -1,3 +1,4 @@
+import json
 import os
 import discord
 import re
@@ -53,11 +54,51 @@ _data_cache_lock = threading.Lock()
 
 intents = discord.Intents.default()
 intents.members = True
-# Enable the privileged gateway intent only when legacy prefix commands are
-# requested. Slash commands work without Message Content access.
-intents.message_content = os.environ.get("ENABLE_PREFIX_COMMANDS", "false").lower() in {
-    "1", "true", "yes", "on"
-}
+
+
+def load_reaction_rules():
+    """Compile the configured JSON mapping of regex patterns to emojis."""
+    raw_rules = os.environ.get("REACTION_RULES", "").strip()
+    if not raw_rules:
+        return []
+    try:
+        rules = json.loads(raw_rules)
+    except json.JSONDecodeError as exc:
+        logger.error("REACTION_RULES must be a JSON object: %s", exc)
+        return []
+    if not isinstance(rules, dict):
+        logger.error("REACTION_RULES must be a JSON object mapping regexes to emojis")
+        return []
+
+    compiled = []
+    for pattern, emoji in rules.items():
+        if (
+            not isinstance(pattern, str)
+            or not pattern
+            or not isinstance(emoji, str)
+            or not emoji
+        ):
+            logger.error(
+                "Ignoring invalid REACTION_RULES entry %r: expected nonempty "
+                "string regex and emoji",
+                pattern,
+            )
+            continue
+        try:
+            compiled.append(
+                (re.compile(pattern), discord.PartialEmoji.from_str(emoji))
+            )
+        except re.error as exc:
+            logger.error("Ignoring invalid reaction regex %r: %s", pattern, exc)
+    return compiled
+
+
+reaction_rules = load_reaction_rules()
+prefix_commands_enabled = os.environ.get(
+    "ENABLE_PREFIX_COMMANDS", "false"
+).lower() in {"1", "true", "yes", "on"}
+# Message text is needed for either prefix commands or configured reactions.
+intents.message_content = prefix_commands_enabled or bool(reaction_rules)
 client = discord.Client(intents=intents)
 tree = discord.app_commands.CommandTree(client)
 
@@ -484,14 +525,15 @@ def callsign_grid(callsign):
 
 
 def get_help(payload, query, *args):
-    # Dynamically create help based on the defined commands (commandmap)
+    # commandmap also powers legacy prefix commands, but /help documents the
+    # slash commands that users should run.
     query = query.split()
-    payload.content = "Usage: "
+    payload.content = "Slash command usage:"
     if len(query) == 0:
         for key in commandmap.keys():
             command = (
                 "\n\t"
-                + key
+                + key.replace("!", "/", 1)
                 + " -- "
                 + commandmap.get(key)[COMMANDMAP_SHORT_HELP]
             )
@@ -499,14 +541,11 @@ def get_help(payload, query, *args):
     else:
         # Help on a specific command
         # Show regular help if advanced is not available
-        if query[0].startswith("!"):
-            commandname = query[0]
-        else:
-            commandname = "!" + query[0]
+        commandname = "!" + query[0].lstrip("!/")
         if commandname in commandmap.keys():
             command = (
                 "\n\t"
-                + query[0]
+                + commandname.replace("!", "/", 1)
                 + " -- "
                 + commandmap.get(commandname)[COMMANDMAP_SHORT_HELP]
             )
@@ -518,7 +557,8 @@ def get_help(payload, query, *args):
                 )
         else:
             payload.content = (
-                f"Command {commandname} not found. Try !help instead."
+                f"Command {commandname.replace('!', '/', 1)} not found. "
+                "Try /help instead."
             )
     return payload
 
@@ -528,17 +568,17 @@ def get_help(payload, query, *args):
 commandmap = {
     "!spots": [get_spots, "Get recent spots for DORC callsigns"],
     "!solar": [get_solar, "Get solar conditions"],
-    "!call": [get_calldata, "Get callsign info '!call <callsign>'"],
-    "!dxcc": [get_dxcc, "Get dxcc info '!dxcc <query>'"],
+    "!call": [get_calldata, "Get callsign info with /call <callsign>"],
+    "!dxcc": [get_dxcc, "Get DXCC info with /dxcc <query>"],
     "!muf": [
         get_muf,
         "Get maximum observed frequency between "
-        "grid squares or callsigns '!muf <from_locator> <to_locator>'",
+        "grid squares or callsigns with /muf <from_locator> <to_locator>",
         get_muf,
     ],
     "!help": [
         get_help,
-        "Get the thing you're reading now. Use !help <command> for detailed help, if available.",
+        "Show commands. Use /help <command> for detailed help, if available.",
     ],
 }
 
@@ -565,7 +605,19 @@ async def send_command_result(interaction, function, query="", *args):
 
 @tree.command(name="spots", description="Show recent spots for DORC callsigns")
 async def slash_spots(interaction: discord.Interaction):
-    await interaction.response.defer(thinking=True)
+    try:
+        await interaction.response.defer(thinking=True)
+    except discord.NotFound:
+        # Discord invalidates an interaction if the bot cannot acknowledge it
+        # within the initial response window. There is no response token left
+        # to edit or follow up with, so avoid reporting this as a command crash.
+        age = (discord.utils.utcnow() - interaction.created_at).total_seconds()
+        logger.warning(
+            "Could not acknowledge /spots interaction after %.2f seconds; "
+            "Discord interaction expired",
+            age,
+        )
+        return
     member_callsigns = []
     if interaction.guild is not None:
         try:
@@ -815,8 +867,17 @@ async def on_message(message):
     if message.author == client.user:
         return
 
-    isBang = False
-    if message.content.startswith("!"):
+    for pattern, emoji in reaction_rules:
+        if pattern.search(message.content):
+            try:
+                await message.add_reaction(emoji)
+            except discord.HTTPException:
+                logger.exception(
+                    "Could not add reaction for matching pattern %r",
+                    pattern.pattern,
+                )
+
+    if prefix_commands_enabled and message.content.startswith("!"):
         async with message.channel.typing():
             command = re.search(r"(^.\w+)?\s?(.*)", message.content)
             payload = Payload()
@@ -852,12 +913,6 @@ async def on_message(message):
             await outgoing.delete()
             await message.delete()
 
-    else:
-        return
-        # non-command branch. @Mention Chat capabilities, maybe, eventually?
-        # To use this, we need to check if the bot is mentioned in the message using
-        #  if client.user.mentioned_in(message)
-        # payload = "Only ! commands are supported. Ask for !help instead."
 
 
 if __name__ == "__main__":

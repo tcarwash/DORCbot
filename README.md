@@ -25,21 +25,34 @@ different lead time or `0` to post at the start. Reminders are posted to the
 channel where they were created. The Compose named volume keeps schedules
 across container rebuilds and restarts.
 
-KISSChat can forward radio messages that mention `@dorcbot` to a Discord text
-channel with the same name as the KISSChat channel. Set
+SUperChat can forward radio messages that mention `@dorcbot` to a Discord text
+channel with the same name as the SUperChat channel. Set
 `KISSCHAT_BRIDGE_TOKEN` to a long random secret in `dorcbot/.env`, keep the
-bridge port (`8765` by default) reachable only from trusted KISSChat stations,
+bridge port (`8765` by default) reachable only from trusted SUperChat stations,
 and configure each station with `KISSCHAT_DORCBOT_URL` and the same
 `KISSCHAT_DORCBOT_TOKEN`. DORCbot records delivered `(origin, sequence)` IDs
 in its persistent data volume, so relays receiving the same radio message do
-not post it twice. KISSChat sends its mention receipt only after DORCbot
-confirms the Discord post.
+not post it twice. SUperChat sends its mention receipt only after DORCbot
+confirms the Discord post. The `KISSCHAT_` settings and `/kisschat/message`
+bridge path are retained for compatibility with existing SUperChat clients.
 
 The legacy `!spots`, `!solar`, `!call`, `!dxcc`, `!muf`, and `!help` commands
 remain available. Most slash commands work without privileged gateway intents;
 `/spots` nickname scanning needs Guild Members Intent. To use prefix commands,
 set `ENABLE_PREFIX_COMMANDS=true` and enable **Message Content Intent** for the
-bot in the Discord Developer Portal.
+bot in the Discord Developer Portal. Regex reactions also read message text, so
+they need **Message Content Intent** enabled in the portal.
+
+Set `REACTION_RULES` in `dorcbot/.env` to a JSON object mapping regular
+expressions to emoji. Each matching message receives the configured reaction;
+patterns use Python regex syntax and are case-sensitive by default. For example:
+
+```dotenv
+REACTION_RULES={"\\bCQ\\b":"📻","\\b73\\b":"👋"}
+```
+
+Restart the bot after changing the rules. Use `(?i)` at the start of a pattern
+for case-insensitive matching, such as `(?i)\\bcq\\b`.
 
 `/spots` reads callsigns from the second word of each member's server nickname,
 using the same convention as `/muf` (for example, `Tyler AG7SU`). A member's
@@ -58,9 +71,9 @@ server at startup. The bot also logs the number of commands synced.
 Create a bot in the [Discord Developer Portal](https://discord.com/developers/applications).
 When generating its invite URL, include the `bot` and `applications.commands`
 scopes. The bot needs permission to view channels, send messages, and embed
-links (KISSChat posts arrive as embeds). Enable **Guild Members Intent** in the
+links (SUperChat posts arrive as embeds). Enable **Guild Members Intent** in the
 Bot settings for `/spots` nickname scanning. Enable **Message Content Intent**
-only if you want to keep using the legacy `!` commands.
+if you use prefix commands or configure regex reactions.
 
 Slash commands are registered globally at startup. Discord may take a little
 while to display newly registered global commands.

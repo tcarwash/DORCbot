@@ -1,6 +1,11 @@
-"""Authenticated HTTP bridge for KISSChat messages addressed to DORCbot."""
+"""Authenticated HTTP bridge for SUperChat messages addressed to DORCbot.
+
+The ``kisschat`` module, database, and route identifiers remain compatible with
+existing SUperChat clients.
+"""
 
 import hmac
+import asyncio
 import logging
 import re
 import sqlite3
@@ -9,7 +14,7 @@ from pathlib import Path
 from aiohttp import web
 import discord
 
-logger = logging.getLogger("dorcbot.kisschat")
+logger = logging.getLogger("dorcbot.superchat")
 CHANNEL_NAME = re.compile(r"^#[A-Za-z0-9_-]{1,31}$")
 ORIGIN = re.compile(r"^[0-9a-fA-F]{32}$")
 
@@ -34,7 +39,7 @@ class KissChatBridge:
 
     async def start(self):
         if not self.token:
-            logger.info("KISSChat bridge disabled; KISSCHAT_BRIDGE_TOKEN is unset")
+            logger.info("SUperChat bridge disabled; KISSCHAT_BRIDGE_TOKEN is unset")
             return
         with self._connect() as db:
             db.execute("UPDATE kisschat_deliveries SET status='failed' WHERE status='sending'")
@@ -44,7 +49,7 @@ class KissChatBridge:
         await self.runner.setup()
         site = web.TCPSite(self.runner, self.host, self.port)
         await site.start()
-        logger.info("KISSChat bridge listening on %s:%s", self.host, self.port)
+        logger.info("SUperChat bridge listening on %s:%s", self.host, self.port)
 
     async def close(self):
         if self.runner:
@@ -72,43 +77,52 @@ class KissChatBridge:
                 not isinstance(channel, str) or not CHANNEL_NAME.fullmatch(channel) or
                 not isinstance(nick, str) or not 1 <= len(nick.encode("utf-8")) <= 16 or
                 not isinstance(body, str) or not 1 <= len(body.encode("utf-8")) <= 4096):
-            raise web.HTTPBadRequest(text="Invalid KISSChat message")
+            raise web.HTTPBadRequest(text="Invalid SUperChat message")
         origin = origin.lower()
+        state = await asyncio.to_thread(self._claim_delivery, origin, seq, channel)
+        if state == "sent":
+            return web.json_response({"status": "sent", "duplicate": True})
+        if state == "sending":
+            raise web.HTTPServiceUnavailable(text="Delivery is in progress")
+
+        discord_channel = self._find_channel(channel[1:])
+        if discord_channel is None:
+            await asyncio.to_thread(self._mark_failed, origin, seq)
+            raise web.HTTPNotFound(text="No unique Discord text channel matches this SUperChat channel")
+        try:
+            embed = discord.Embed(title=f"SUperChat · {channel}", description=body)
+            embed.set_author(name=nick)
+            sent = await discord_channel.send(
+                embed=embed, allowed_mentions=discord.AllowedMentions.none())
+        except Exception:
+            await asyncio.to_thread(self._mark_failed, origin, seq)
+            logger.exception("Could not post SUperChat message %s:%s", origin, seq)
+            raise web.HTTPServiceUnavailable(text="Discord delivery failed")
+        await asyncio.to_thread(self._mark_sent, origin, seq, sent.id)
+        return web.json_response({"status": "sent", "duplicate": False})
+
+    def _claim_delivery(self, origin, seq, channel):
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
                 "SELECT status FROM kisschat_deliveries WHERE origin=? AND seq=?",
                 (origin, seq),
             ).fetchone()
-            if row and row[0] == "sent":
-                return web.json_response({"status": "sent", "duplicate": True})
-            if row and row[0] == "sending":
-                raise web.HTTPServiceUnavailable(text="Delivery is in progress")
+            if row and row[0] in {"sent", "sending"}:
+                return row[0]
             db.execute(
                 "INSERT INTO kisschat_deliveries(origin,seq,channel,status) VALUES(?,?,?,'sending') "
                 "ON CONFLICT(origin,seq) DO UPDATE SET channel=excluded.channel,status='sending'",
                 (origin, seq, channel),
             )
+            return "claimed"
 
-        discord_channel = self._find_channel(channel[1:])
-        if discord_channel is None:
-            self._mark_failed(origin, seq)
-            raise web.HTTPNotFound(text="No unique Discord text channel matches this KISSChat channel")
-        try:
-            embed = discord.Embed(title=f"KISSChat · {channel}", description=body)
-            embed.set_author(name=nick)
-            sent = await discord_channel.send(
-                embed=embed, allowed_mentions=discord.AllowedMentions.none())
-        except Exception:
-            self._mark_failed(origin, seq)
-            logger.exception("Could not post KISSChat message %s:%s", origin, seq)
-            raise web.HTTPServiceUnavailable(text="Discord delivery failed")
+    def _mark_sent(self, origin, seq, message_id):
         with self._connect() as db:
             db.execute(
                 "UPDATE kisschat_deliveries SET status='sent',discord_message_id=? "
-                "WHERE origin=? AND seq=?", (sent.id, origin, seq),
+                "WHERE origin=? AND seq=?", (message_id, origin, seq),
             )
-        return web.json_response({"status": "sent", "duplicate": False})
 
     def _find_channel(self, name):
         matches = [channel for channel in self.client.get_all_channels()

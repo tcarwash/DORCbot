@@ -119,7 +119,7 @@ class testOtherCommands(unittest.TestCase):
         with mock_cmdmap:
             out = dorcbot.get_help(payload, "").content
 
-        self.assertRegex(out, r".*!spots.*")
+        self.assertRegex(out, r".*/spots.*")
 
 
 if __name__ == "__main__":
