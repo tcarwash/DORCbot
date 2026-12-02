@@ -11,6 +11,7 @@ import asyncio
 import logging
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from zoneinfo import ZoneInfo
 from . import kc2g, shared
 from .reminders import ReminderStore, parse_schedule_time
@@ -362,19 +363,55 @@ def get_calldata(payload, callsign, *args):
 
 
 def get_spots(payload, query="", member_callsigns=None, *args):
-    callsigns = sorted(set(DORC_CALLSIGNS).union(member_callsigns or []))
+    callsigns = sorted({call.strip().upper()
+                        for call in [*DORC_CALLSIGNS, *(member_callsigns or [])]
+                        if call.strip()})
     if not callsigns:
         return error("No member callsigns found. Add a callsign to member nicknames or use /callsign set.")
-    if len(callsigns) > 30:
-        return error("HamQTH supports at most 30 callsigns per spots request.")
-    calls = ",".join(callsigns)
-    response = cached_json(
-        f"spots:{calls}",
-        f"{HAMQTH_API}/spots",
-        {"calls": calls, "limit": 200},
-        ttl=60,
-    )
-    spots = response.get("spots", []) if isinstance(response, dict) else []
+    spots = []
+    seen = set()
+    failed = 0
+    batch_size = 30
+    for start in range(0, len(callsigns), batch_size):
+        calls = ",".join(callsigns[start:start + batch_size])
+        try:
+            response = cached_json(
+                f"spots:{calls}",
+                f"{HAMQTH_API}/spots",
+                {"calls": calls, "limit": 200},
+                ttl=60,
+            )
+            if not isinstance(response, dict) or not isinstance(response.get("spots"), list):
+                raise ValueError("Invalid HamQTH spots response")
+        except (requests.RequestException, ValueError):
+            failed += 1
+            logger.warning("HamQTH spots batch %d failed", start // batch_size + 1)
+            continue
+        for spot in response["spots"]:
+            if not isinstance(spot, dict):
+                continue
+            key = tuple(str(spot.get(field)) for field in
+                        ("dxcall", "freq", "mode", "spotter", "time"))
+            if key not in seen:
+                seen.add(key)
+                spots.append(spot)
+    if failed == (len(callsigns) + batch_size - 1) // batch_size:
+        return error("HamQTH spots lookup failed. Please try again in a moment.")
+
+    def spot_time(spot):
+        value = str(spot.get("time", ""))
+        try:
+            timestamp = parsedate_to_datetime(value)
+        except (ValueError, TypeError, OverflowError):
+            try:
+                timestamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            except (ValueError, TypeError, OverflowError):
+                return float("-inf")
+        if timestamp.tzinfo is None:
+            timestamp = timestamp.replace(tzinfo=timezone.utc)
+        return timestamp.timestamp()
+
+    spots.sort(key=spot_time, reverse=True)
     payload.content = "Recent spots of DORC members (data provided by HamQTH):\n\n"
     table = [
         [
@@ -392,6 +429,9 @@ def get_spots(payload, query="", member_callsigns=None, *args):
         )
     else:
         payload.content += "No recent spots found for the configured member callsigns."
+
+    if failed:
+        payload.content += f"\n\nWarning: {failed} HamQTH batch(es) failed; results may be incomplete."
 
     return payload
 

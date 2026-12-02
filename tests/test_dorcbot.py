@@ -23,6 +23,43 @@ class testSpots(unittest.TestCase):
 
         self.assertRegex(spots, "^Recent spots.+\n\nCall.+\n.+\nAF7SO.+GMT$")
 
+    @patch("dorcbot.dorcbot.cached_json")
+    def test_spots_batch_boundaries(self, lookup):
+        for count in (30, 31, 60, 61):
+            with self.subTest(count=count), patch.object(dorcbot, "DORC_CALLSIGNS", ["K0AAA"]):
+                lookup.reset_mock()
+                lookup.return_value = {"spots": []}
+                calls = [f"K{i}AAA" for i in range(count)]
+                dorcbot.get_spots(dorcbot.Payload(), member_callsigns=calls + ["k0aaa"])
+                batches = [c.args[2]["calls"].split(",") for c in lookup.call_args_list]
+                self.assertEqual(len(batches), (count + 29) // 30)
+                self.assertTrue(all(len(batch) <= 30 for batch in batches))
+                self.assertEqual(sorted(sum(batches, [])), sorted(calls))
+
+    @patch("dorcbot.dorcbot.cached_json")
+    def test_spots_merge_and_sort(self, lookup):
+        old = {"dxcall": "OLD", "time": "Wed, 09 Jun 2021 01:25:21 GMT"}
+        new = {"dxcall": "NEW", "time": "Thu, 10 Jun 2021 01:25:21 GMT"}
+        lookup.side_effect = [{"spots": [old]}, {"spots": [new, old]}]
+        with patch.object(dorcbot, "DORC_CALLSIGNS", []):
+            result = dorcbot.get_spots(dorcbot.Payload(), member_callsigns=[f"K{i}AAA" for i in range(31)])
+        self.assertLess(result.content.index("NEW"), result.content.index("OLD"))
+        self.assertEqual(result.content.count("OLD"), 1)
+
+    @patch("dorcbot.dorcbot.cached_json")
+    def test_spots_partial_failure(self, lookup):
+        lookup.side_effect = [dorcbot.requests.Timeout(), {"spots": [{"dxcall": "AG7SU"}]}]
+        with patch.object(dorcbot, "DORC_CALLSIGNS", []):
+            result = dorcbot.get_spots(dorcbot.Payload(), member_callsigns=[f"K{i}AAA" for i in range(31)])
+        self.assertIn("AG7SU", result.content)
+        self.assertIn("incomplete", result.content)
+
+    @patch("dorcbot.dorcbot.cached_json", side_effect=dorcbot.requests.Timeout())
+    def test_spots_all_failed(self, lookup):
+        with patch.object(dorcbot, "DORC_CALLSIGNS", ["AG7SU"]):
+            result = dorcbot.get_spots(dorcbot.Payload())
+        self.assertIn("lookup failed", result.embed.description)
+
 
 class testSolar(unittest.TestCase):
     def setUp(self):
