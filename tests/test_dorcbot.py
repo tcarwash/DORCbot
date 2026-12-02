@@ -1,6 +1,6 @@
 import unittest
 import sys
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 sys.path.append("./dorcbot")
 import dorcbot.dorcbot as dorcbot
@@ -59,6 +59,66 @@ class testSpots(unittest.TestCase):
         with patch.object(dorcbot, "DORC_CALLSIGNS", ["AG7SU"]):
             result = dorcbot.get_spots(dorcbot.Payload())
         self.assertIn("lookup failed", result.embed.description)
+
+
+class TestLookupInteractions(unittest.IsolatedAsyncioTestCase):
+    def interaction(self, acknowledged=False):
+        interaction = Mock()
+        interaction.created_at = dorcbot.discord.utils.utcnow()
+        interaction.response.is_done.return_value = acknowledged
+        interaction.response.defer = AsyncMock()
+        interaction.response.send_message = AsyncMock()
+        interaction.edit_original_response = AsyncMock()
+        return interaction
+
+    def not_found(self, code):
+        response = Mock(status=404, reason="Not Found")
+        return dorcbot.discord.NotFound(response, {"code": code, "message": "Not found"})
+
+    async def test_defers_before_lookup(self):
+        interaction = self.interaction()
+
+        def lookup(payload, query):
+            interaction.response.defer.assert_awaited_once_with(thinking=True)
+            payload.content = "solar data"
+            return payload
+
+        await dorcbot.send_command_result(interaction, lookup)
+        interaction.edit_original_response.assert_awaited_once_with(content="```solar data```")
+        interaction.response.send_message.assert_not_awaited()
+
+    async def test_already_deferred(self):
+        interaction = self.interaction(acknowledged=True)
+        lookup = Mock(return_value=dorcbot.Payload(content="spots"))
+        await dorcbot.send_command_result(interaction, lookup)
+        interaction.response.defer.assert_not_awaited()
+        interaction.edit_original_response.assert_awaited_once()
+
+    async def test_expired_acknowledgement_skips_lookup(self):
+        interaction = self.interaction()
+        interaction.response.defer.side_effect = self.not_found(10062)
+        lookup = Mock()
+        await dorcbot.send_command_result(interaction, lookup)
+        lookup.assert_not_called()
+        interaction.edit_original_response.assert_not_awaited()
+        interaction.response.send_message.assert_not_awaited()
+
+    async def test_failed_lookup_edits_deferred_response(self):
+        interaction = self.interaction()
+        lookup = Mock(side_effect=RuntimeError("test error"))
+        lookup.__name__ = "lookup"
+        await dorcbot.send_command_result(interaction, lookup)
+        interaction.edit_original_response.assert_awaited_once_with(
+            content="That lookup failed. Please try again in a moment.", embeds=[])
+        interaction.response.send_message.assert_not_awaited()
+
+    async def test_expired_edit_does_not_retry(self):
+        interaction = self.interaction()
+        interaction.edit_original_response.side_effect = self.not_found(10015)
+        lookup = Mock(return_value=dorcbot.Payload(content="solar"))
+        await dorcbot.send_command_result(interaction, lookup)
+        interaction.edit_original_response.assert_awaited_once()
+        interaction.response.send_message.assert_not_awaited()
 
 
 class testSolar(unittest.TestCase):

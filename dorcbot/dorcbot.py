@@ -623,40 +623,49 @@ commandmap = {
 }
 
 
+async def acknowledge_lookup(interaction):
+    """Acknowledge before network or database work; never retry an expired token."""
+    if interaction.response.is_done():
+        return True
+    try:
+        await interaction.response.defer(thinking=True)
+    except discord.NotFound as exc:
+        if exc.code != 10062:
+            raise
+        age = (discord.utils.utcnow() - interaction.created_at).total_seconds()
+        logger.warning("Discord lookup interaction expired before acknowledgement (age %.2fs)", age)
+        return False
+    return True
+
+
+async def edit_lookup_response(interaction, **kwargs):
+    try:
+        await interaction.edit_original_response(**kwargs)
+    except discord.NotFound as exc:
+        if exc.code not in (10062, 10015, 10008):
+            raise
+        logger.warning("Discord lookup response is no longer available (code %s)", exc.code)
+
+
 async def send_command_result(interaction, function, query="", *args):
-    """Run a blocking data lookup away from Discord's event loop."""
+    """Acknowledge immediately, then run blocking lookups off the event loop."""
+    if not await acknowledge_lookup(interaction):
+        return
     payload = Payload()
     payload.author = interaction.user
     try:
         payload = await asyncio.to_thread(function, payload, query, *args)
-        if interaction.response.is_done():
-            await interaction.edit_original_response(**payload.send())
-        else:
-            await interaction.response.send_message(**payload.send())
+        kwargs = payload.send()
     except Exception:
         # Keep service details and credentials out of public Discord messages.
         logger.exception("Slash command %s failed", function.__name__)
-        message = "That lookup failed. Please try again in a moment."
-        if interaction.response.is_done():
-            await interaction.edit_original_response(content=message, embeds=[])
-        else:
-            await interaction.response.send_message(message, ephemeral=True)
+        kwargs = {"content": "That lookup failed. Please try again in a moment.", "embeds": []}
+    await edit_lookup_response(interaction, **kwargs)
 
 
 @tree.command(name="spots", description="Show recent spots for DORC callsigns")
 async def slash_spots(interaction: discord.Interaction):
-    try:
-        await interaction.response.defer(thinking=True)
-    except discord.NotFound:
-        # Discord invalidates an interaction if the bot cannot acknowledge it
-        # within the initial response window. There is no response token left
-        # to edit or follow up with, so avoid reporting this as a command crash.
-        age = (discord.utils.utcnow() - interaction.created_at).total_seconds()
-        logger.warning(
-            "Could not acknowledge /spots interaction after %.2f seconds; "
-            "Discord interaction expired",
-            age,
-        )
+    if not await acknowledge_lookup(interaction):
         return
     member_callsigns = []
     if interaction.guild is not None:
@@ -673,7 +682,8 @@ async def slash_spots(interaction: discord.Interaction):
                     member_callsigns.append(callsign)
         except Exception:
             logger.exception("Could not collect callsigns for guild %s", interaction.guild_id)
-            await interaction.edit_original_response(
+            await edit_lookup_response(
+                interaction,
                 content=(
                     "I couldn't read the server member list. Enable the Guild Members intent "
                     "for DORCbot in the Discord Developer Portal, then restart it."
@@ -958,4 +968,4 @@ async def on_message(message):
 if __name__ == "__main__":
     if not TOKEN:
         raise SystemExit("TOKEN is required; configure dorcbot/.env or the environment")
-    client.run(TOKEN)
+    client.run(TOKEN, log_handler=None)
