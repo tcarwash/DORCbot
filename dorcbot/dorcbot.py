@@ -14,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from zoneinfo import ZoneInfo
 from . import kc2g, shared
+from .cache import DataCache, warnings as cache_warnings
 from .reminders import ReminderStore, parse_schedule_time
 from .callsigns import CallsignStore
 from .kisschat_bridge import KissChatBridge
@@ -50,8 +51,9 @@ HAMQTH_API = "https://www.hamqth.com/api/v2"
 _hamqth_token = None
 _hamqth_token_expires = 0
 _hamqth_token_lock = threading.Lock()
-_data_cache = {}
-_data_cache_lock = threading.Lock()
+_spots_request_lock = threading.Lock()
+_spots_request_after = 0.0
+_data_cache = DataCache(os.environ.get("API_CACHE_PATH", str(Path(REMINDER_DB_PATH).with_name("api-cache.sqlite3"))))
 
 intents = discord.Intents.default()
 intents.members = True
@@ -118,6 +120,7 @@ async def setup_hook():
         synced = await tree.sync()
         logger.info("Synced %d global application commands", len(synced))
     asyncio.create_task(reminder_dispatcher())
+    asyncio.create_task(refresh_solar_cache())
 
 
 async def reminder_dispatcher():
@@ -222,18 +225,38 @@ def nickname_callsign(user):
     return candidate if match and match.group(0) == candidate else None
 
 
-def cached_json(key, url, params=None, ttl=60):
-    now = time.monotonic()
-    with _data_cache_lock:
-        cached = _data_cache.get(key)
-        if cached and cached[0] > now:
-            return cached[1]
-    response = requests.get(url, params=params, timeout=15)
-    response.raise_for_status()
-    data = response.json()
-    with _data_cache_lock:
-        _data_cache[key] = (now + ttl, data)
-    return data
+def fetch_spots_http(url, params):
+    """Respect the upstream request interval across batches and concurrent guilds."""
+    global _spots_request_after
+    with _spots_request_lock:
+        time.sleep(max(0, _spots_request_after - time.monotonic()))
+        _spots_request_after = time.monotonic() + 15
+        return requests.get(url, params=params, timeout=15)
+
+
+def cached_json(key, url, params=None, ttl=60, stale=0, validate=None):
+    def fetch():
+        response = (fetch_spots_http(url, params) if key.startswith("spots:")
+                    else requests.get(url, params=params, timeout=15))
+        response.raise_for_status()
+        data = response.json()
+        if validate is not None and not validate(data):
+            raise ValueError("Invalid upstream response")
+        return data
+    return _data_cache.get(key, fetch, ttl, stale)
+
+
+async def refresh_solar_cache():
+    while not client.is_closed():
+        try:
+            await asyncio.to_thread(get_solar, Payload())
+        except Exception:
+            logger.warning("Solar cache refresh failed", exc_info=True)
+        try:
+            await asyncio.to_thread(_data_cache.maintenance)
+        except Exception:
+            logger.warning("Cache maintenance failed", exc_info=True)
+        await asyncio.sleep(300)
 
 
 def hamqth_token(force_refresh=False):
@@ -262,6 +285,13 @@ def calldata(callsign):
     if not HAMQTH_CALLSIGN or not HAMQTH_PASSWORD:
         return None
     callsign = callsign.split(";")[0].strip().upper()
+    return _data_cache.get(
+        f"callbook:{HAMQTH_CALLSIGN.upper()}:{callsign}",
+        lambda: _fetch_calldata(callsign), 86400, 7 * 86400, negative_ttl=900,
+    )
+
+
+def _fetch_calldata(callsign):
     response = requests.get(
         f"{HAMQTH_API}/callbook/{requests.utils.quote(callsign, safe='')}",
         params={"app": "DORCbot"},
@@ -299,7 +329,7 @@ def dxcc(query):
         f"dxcc:{param}:{query}",
         f"{HAMQTH_API}/dxcc",
         {param: query},
-        ttl=86400,
+        ttl=7 * 86400, stale=30 * 86400,
     )
     entity = record.get("entity") or {}
     return {
@@ -362,77 +392,114 @@ def get_calldata(payload, callsign, *args):
     return payload
 
 
+def spot_timestamp(spot):
+    value = str(spot.get("time", ""))
+    try:
+        timestamp = parsedate_to_datetime(value)
+    except (ValueError, TypeError, OverflowError):
+        try:
+            timestamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except (ValueError, TypeError, OverflowError):
+            return None
+    return timestamp if timestamp.tzinfo else timestamp.replace(tzinfo=timezone.utc)
+
+
+def spot_member(dxcall, callsigns):
+    dxcall = str(dxcall).upper()
+    if dxcall in callsigns:
+        return dxcall
+    return next((call for call in sorted(callsigns, key=lambda c: (-len(c), c))
+                 if call in dxcall.split("/")), None)
+
+
 def get_spots(payload, query="", member_callsigns=None, *args):
-    callsigns = sorted({call.strip().upper()
-                        for call in [*DORC_CALLSIGNS, *(member_callsigns or [])]
-                        if call.strip()})
+    try:
+        hours = int(query or 1)
+        if not 1 <= hours <= 24:
+            raise ValueError
+    except (ValueError, TypeError):
+        return error("Choose a lookback between 1 and 24 hours.")
+    names = {call.strip().upper(): name for call, name in
+             (member_callsigns.items() if isinstance(member_callsigns, dict) else
+              ((call, "") for call in (member_callsigns or []))) if call.strip()}
+    callsigns = sorted(set(DORC_CALLSIGNS) | set(names))
     if not callsigns:
         return error("No member callsigns found. Add a callsign to member nicknames or use /callsign set.")
-    spots = []
-    seen = set()
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(hours=hours)
+    latest = {}
     failed = 0
-    batch_size = 30
-    for start in range(0, len(callsigns), batch_size):
-        calls = ",".join(callsigns[start:start + batch_size])
+    incomplete = False
+    successes = 0
+    # A full batch can hide quieter members. Requery only missing callsigns
+    # if the upstream result cap prevented covering the requested time window.
+    batches = [callsigns[i:i + 30] for i in range(0, len(callsigns), 30)]
+    while batches:
+        batch = batches.pop(0)
+        calls = ",".join(batch)
         try:
             response = cached_json(
-                f"spots:{calls}",
-                f"{HAMQTH_API}/spots",
-                {"calls": calls, "limit": 200},
-                ttl=60,
+                f"spots:{calls}", f"{HAMQTH_API}/spots",
+                {"calls": calls, "limit": 200}, ttl=60, stale=900,
+                validate=lambda data: isinstance(data, dict) and isinstance(data.get("spots"), list),
             )
             if not isinstance(response, dict) or not isinstance(response.get("spots"), list):
                 raise ValueError("Invalid HamQTH spots response")
         except (requests.RequestException, ValueError):
             failed += 1
-            logger.warning("HamQTH spots batch %d failed", start // batch_size + 1)
+            logger.warning("HamQTH spots batch failed")
             continue
+        successes += 1
+        timestamps = []
         for spot in response["spots"]:
             if not isinstance(spot, dict):
                 continue
-            key = tuple(str(spot.get(field)) for field in
-                        ("dxcall", "freq", "mode", "spotter", "time"))
-            if key not in seen:
-                seen.add(key)
-                spots.append(spot)
-    if failed == (len(callsigns) + batch_size - 1) // batch_size:
+            stamp = spot_timestamp(spot)
+            if stamp is None:
+                continue
+            timestamps.append(stamp)
+            call = spot_member(spot.get("dxcall", ""), batch)
+            if call and cutoff <= stamp <= datetime.now(timezone.utc) and (call not in latest or stamp > latest[call][0]):
+                latest[call] = (stamp, spot)
+        missing = [call for call in batch if call not in latest]
+        if missing and len(response["spots"]) >= 200 and (not timestamps or min(timestamps) > cutoff):
+            if len(batch) > 1:
+                if len(missing) == len(batch):
+                    half = len(batch) // 2
+                    batches.extend([batch[:half], batch[half:]])
+                else:
+                    batches.append(missing)
+            else:
+                incomplete = True
+    if not successes:
         return error("HamQTH spots lookup failed. Please try again in a moment.")
 
-    def spot_time(spot):
-        value = str(spot.get("time", ""))
-        try:
-            timestamp = parsedate_to_datetime(value)
-        except (ValueError, TypeError, OverflowError):
-            try:
-                timestamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
-            except (ValueError, TypeError, OverflowError):
-                return float("-inf")
-        if timestamp.tzinfo is None:
-            timestamp = timestamp.replace(tzinfo=timezone.utc)
-        return timestamp.timestamp()
+    def clean(value, width=64):
+        return " ".join(str(value or "?").replace("`", "'").split())[:width]
 
-    spots.sort(key=spot_time, reverse=True)
-    payload.content = "Recent spots of DORC members (data provided by HamQTH):\n\n"
-    table = [
-        [
-            spot.get("dxcall", "?"),
-            spot.get("freq", "?"),
-            spot.get("mode") or "?",
-            spot.get("spotter", "?"),
-            spot.get("time", "?"),
-        ]
-        for spot in spots[:5]
-    ]
-    if table:
-        payload.content += tabulate(
-            table, ["Call", "kHz", "mode", "spotted by", "time UTC"]
-        )
-    else:
-        payload.content += "No recent spots found for the configured member callsigns."
-
-    if failed:
-        payload.content += f"\n\nWarning: {failed} HamQTH batch(es) failed; results may be incomplete."
-
+    header = f"Recent spots of DORC members — last {hours}h (HamQTH)"
+    rows = []
+    for call, (stamp, spot) in sorted(latest.items(), key=lambda item: item[1][0], reverse=True):
+        rows.append([clean(names.get(call) or call), clean(spot.get("dxcall"), 20),
+                     clean(spot.get("freq"), 14), clean(spot.get("mode"), 12),
+                     clean(spot.get("spotter"), 20), stamp.strftime("%m-%d %H:%M")])
+    headings = ["Display name", "Call", "kHz", "Mode", "Spotted by", "UTC"]
+    pages = []
+    current = []
+    for row in rows:
+        candidate = header + "\n\n" + tabulate(current + [row], headings)
+        if len(candidate.encode("utf-16-le")) // 2 > 1850 and current:
+            pages.append(header + "\n\n" + tabulate(current, headings))
+            current = []
+        current.append(row)
+    if current:
+        pages.append(header + "\n\n" + tabulate(current, headings))
+    if not pages:
+        pages.append(header + "\n\nNo recent spots found for the configured member callsigns.")
+    if failed or incomplete:
+        pages.append("Warning: some HamQTH results were unavailable or capped; results may be incomplete.")
+    payload.content = pages[0]
+    payload.pages = pages[1:]
     return payload
 
 
@@ -470,12 +537,12 @@ def get_solar(payload, *args):
     flux_data = cached_json(
         "noaa:solar-flux",
         "https://services.swpc.noaa.gov/json/solar-radio-flux.json",
-        ttl=300,
+        ttl=900, stale=86400,
     )
     kp_data = cached_json(
         "noaa:planetary-k",
         "https://services.swpc.noaa.gov/products/noaa-planetary-k-index.json",
-        ttl=300,
+        ttl=300, stale=3600,
     )
     flux_time, flux = _latest_measurement(flux_data, ("adjusted", "flux", "sfi"))
     kp_time, kp = _latest_measurement(kp_data, ("kp_index", "kp", "k"))
@@ -525,7 +592,10 @@ def get_muf(payload, query, *args):
 
         if shared.isvalidgrid(loc_from) and shared.isvalidgrid(loc_to):
             payload.content = f"MUF from {loc_from.upper()} to {loc_to.upper()}:\n(Courtesy of KC2G/prop.kc2g.com)\n\n"
-            muf = kc2g.muf(loc_from, loc_to)
+            muf = _data_cache.get(
+                f"muf:{loc_from.upper()}:{loc_to.upper()}",
+                lambda: kc2g.muf(loc_from.upper(), loc_to.upper()), 300, 1800,
+            )
             tab = []
             header = ["MUF Short Path", "MUF Long Path"]
             row = [muf["muf_sp"], muf["muf_lp"]]
@@ -606,7 +676,7 @@ def get_help(payload, query, *args):
 # Add commands here. Format:
 #    '!command': [function_to_create_final_output], "Help text", detailed_usage_function_name
 commandmap = {
-    "!spots": [get_spots, "Get recent spots for DORC callsigns"],
+    "!spots": [get_spots, "Show each member’s latest spot; optional lookback in hours (1–24)"],
     "!solar": [get_solar, "Get solar conditions"],
     "!call": [get_calldata, "Get callsign info with /call <callsign>"],
     "!dxcc": [get_dxcc, "Get DXCC info with /dxcc <query>"],
@@ -641,10 +711,30 @@ async def acknowledge_lookup(interaction):
 async def edit_lookup_response(interaction, **kwargs):
     try:
         await interaction.edit_original_response(**kwargs)
+        return True
     except discord.NotFound as exc:
         if exc.code not in (10062, 10015, 10008):
             raise
         logger.warning("Discord lookup response is no longer available (code %s)", exc.code)
+        return False
+
+
+def run_lookup(function, payload, query, *args):
+    token = cache_warnings.set(set())
+    try:
+        result = function(payload, query, *args)
+        notices = cache_warnings.get()
+        if notices:
+            warning = "Warning: " + "; ".join(sorted(notices))
+            if getattr(result, "pages", None):
+                result.pages.append(warning)
+            elif len(result.content) + len(warning) < 1900:
+                result.content += "\n\n" + warning
+            else:
+                result.pages = [warning]
+        return result
+    finally:
+        cache_warnings.reset(token)
 
 
 async def send_command_result(interaction, function, query="", *args):
@@ -654,20 +744,29 @@ async def send_command_result(interaction, function, query="", *args):
     payload = Payload()
     payload.author = interaction.user
     try:
-        payload = await asyncio.to_thread(function, payload, query, *args)
+        payload = await asyncio.to_thread(run_lookup, function, payload, query, *args)
         kwargs = payload.send()
+        pages = getattr(payload, "pages", [])
     except Exception:
         # Keep service details and credentials out of public Discord messages.
         logger.exception("Slash command %s failed", function.__name__)
         kwargs = {"content": "That lookup failed. Please try again in a moment.", "embeds": []}
-    await edit_lookup_response(interaction, **kwargs)
+        pages = []
+    if await edit_lookup_response(interaction, **kwargs):
+        for page in pages:
+            try:
+                await interaction.followup.send(f"```{page}```", allowed_mentions=discord.AllowedMentions.none())
+            except discord.NotFound:
+                logger.warning("Discord lookup followup expired")
+                break
 
 
 @tree.command(name="spots", description="Show recent spots for DORC callsigns")
-async def slash_spots(interaction: discord.Interaction):
+@discord.app_commands.describe(hours="Hours of recent activity (1–24; default 1)")
+async def slash_spots(interaction: discord.Interaction, hours: discord.app_commands.Range[int, 1, 24] = 1):
     if not await acknowledge_lookup(interaction):
         return
-    member_callsigns = []
+    member_callsigns = {}
     if interaction.guild is not None:
         try:
             members = [member async for member in interaction.guild.fetch_members(limit=None)]
@@ -679,7 +778,7 @@ async def slash_spots(interaction: discord.Interaction):
                     continue
                 callsign = registered.get(member.id) or nickname_callsign(member)
                 if callsign:
-                    member_callsigns.append(callsign)
+                    member_callsigns.setdefault(callsign.upper(), member.display_name)
         except Exception:
             logger.exception("Could not collect callsigns for guild %s", interaction.guild_id)
             await edit_lookup_response(
@@ -691,7 +790,7 @@ async def slash_spots(interaction: discord.Interaction):
                 embeds=[],
             )
             return
-    await send_command_result(interaction, get_spots, "", member_callsigns)
+    await send_command_result(interaction, get_spots, str(hours), member_callsigns)
 
 
 @tree.command(name="solar", description="Show current solar conditions")
@@ -940,12 +1039,14 @@ async def on_message(message):
             else:
                 try:
                     payload = await asyncio.to_thread(
-                        func[0], payload, command.group(2)
+                        run_lookup, func[0], payload, command.group(2)
                     )
                 except Exception:
                     logger.exception("Prefix command %s failed", command.group(1))
                     payload = error("That lookup failed. Please try again in a moment.")
         outgoing = await message.channel.send(**payload.send())
+        for page in getattr(payload, "pages", []):
+            await message.channel.send(f"```{page}```", allowed_mentions=discord.AllowedMentions.none())
 
         def wrapper(outgoing):
             def check(reaction, user):

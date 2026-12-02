@@ -7,7 +7,7 @@ lookups and propagation information.
 
 Commands are available as Discord slash commands:
 
-- `/spots` — show recent DX cluster spots for configured DORC callsigns
+- `/spots` — show each member’s latest DX spot, with optional hours (1–24)
 - `/solar` — show solar radio flux and planetary K index from NOAA
 - `/call callsign` — look up a callsign through HamQTH
 - `/dxcc query` — look up a callsign or DXCC entity through HamQTH data
@@ -109,10 +109,35 @@ python -m dorcbot.dorcbot
 ```
 
 `/spots` uses HamQTH's public DX cluster endpoint. Set `DORC_CALLSIGNS` to a
-comma-separated list of up to 30 member callsigns, for example
-`DORC_CALLSIGNS=AG7SU,W1AW`. HamQTH asks clients not to poll this endpoint more
-often than every 15 seconds; DORCbot caches results for one minute. `/solar`
-uses NOAA SWPC's public JSON feeds. `/dxcc` uses HamQTH's no-login DXCC data.
+comma-separated list of additional member callsigns, for example
+`DORC_CALLSIGNS=AG7SU,W1AW`. There is no 30-member limit: requests are batched
+in groups of at most 30 and paced at HamQTH's requested 15-second interval.
+Use `/spots hours:5` to show each callsign's newest spot in the last five hours;
+the default is one hour, and the maximum is 24. Only spotted members appear,
+with Discord display names when known. Longer lists are split into messages.
+HamQTH returns at most 200 reports per query, so the bot filters timestamps
+locally and retries missing callsigns when a batch is full. Upstream coverage
+is not guaranteed. `/solar` uses NOAA SWPC's public JSON feeds.
+
+### API caching
+
+The shared SQLite cache defaults to `api-cache.sqlite3` next to the reminder
+database (in the persistent Docker data volume); override with
+`API_CACHE_PATH`. Concurrent requests for the same key share one lookup.
+Expired records are removed during maintenance and the cache is limited to
+2,048 records and 32 MiB of JSON payloads. Provider outages may use bounded
+stale data with an age warning; authentication failures are not cached.
+Solar data is refreshed every five minutes and cache statistics are logged.
+
+| Data | Fresh TTL | Extra stale allowance |
+| --- | --- | --- |
+| DX spots | 1 minute | 15 minutes |
+| Solar flux | 15 minutes | 24 hours |
+| Planetary K index | 5 minutes | 1 hour |
+| DXCC | 7 days | 30 days |
+| Callbook profile | 24 hours | 7 days |
+| Callbook not found | 15 minutes | none |
+| KC2G MUF | 5 minutes | 30 minutes |
 
 International callbook profiles and callsign-based `/muf` lookups use
 HamQTH's free API account. Create an account and set `HAMQTH_CALLSIGN` and

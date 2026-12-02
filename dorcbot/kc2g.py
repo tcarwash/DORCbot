@@ -2,9 +2,13 @@ import requests
 
 
 def muf(grid_from, grid_to):
-    mofdata = requests.get(
+    response = requests.get(
         "https://prop.kc2g.com/api/ptp.json",
         params={"from_grid": grid_from, "to_grid": grid_to, "path": "both"},
         timeout=15,
-    ).json()
-    return mofdata[0].get("metrics")
+    )
+    response.raise_for_status()
+    mofdata = response.json()
+    if not isinstance(mofdata, list) or not mofdata or not isinstance(mofdata[0].get("metrics"), dict):
+        raise ValueError("Invalid KC2G response")
+    return mofdata[0]["metrics"]
