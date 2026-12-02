@@ -23,6 +23,12 @@ def recent(minutes=0):
 
 
 class testSpots(CacheTestCase):
+    def setUp(self):
+        super().setUp()
+        patcher = patch.object(dorcbot.reporter, "enabled", False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
 
     @patch("dorcbot.dorcbot.requests.get")
     def test_spots(self, mock_get):
@@ -93,6 +99,24 @@ class testSpots(CacheTestCase):
             result = dorcbot.get_spots(dorcbot.Payload(), member_callsigns=[f"K{i}AAA" for i in range(31)])
         self.assertIn("K9AAA", result.content)
         self.assertIn("incomplete", " ".join(result.pages))
+
+    @patch("dorcbot.dorcbot.cached_json")
+    def test_pskr_merges_newest_and_survives_hamqth_failure(self, lookup):
+        lookup.return_value = {"spots": [{"dxcall": "AG7SU", "time": recent(20), "freq": "7000"}]}
+        report = {"dxcall": "AG7SU", "time": recent(5), "freq": "14075.528",
+                  "mode": "FT8", "spotter": "W1AW", "source": "PSKR", "snr": -14}
+        with patch.object(dorcbot.reporter, "enabled", True), \
+             patch.object(dorcbot.reporter, "latest", return_value=[report]), \
+             patch.object(dorcbot.reporter, "status", return_value=None), \
+             patch.object(dorcbot, "DORC_CALLSIGNS", []):
+            result = dorcbot.get_spots(dorcbot.Payload(), "5", {"AG7SU": "Member"})
+            self.assertIn("PSKR", result.content)
+            self.assertIn("-14", result.content)
+            self.assertNotIn("7000", result.content)
+            lookup.side_effect = dorcbot.requests.Timeout()
+            fallback = dorcbot.get_spots(dorcbot.Payload(), "5", {"AG7SU": "Member"})
+            self.assertIn("PSKR", fallback.content)
+            self.assertIn("incomplete", " ".join(fallback.pages))
 
     @patch("dorcbot.dorcbot.cached_json", side_effect=dorcbot.requests.Timeout())
     def test_spots_all_failed(self, lookup):

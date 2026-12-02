@@ -15,6 +15,7 @@ from email.utils import parsedate_to_datetime
 from zoneinfo import ZoneInfo
 from . import kc2g, shared
 from .cache import DataCache, warnings as cache_warnings
+from .pskreporter import Reporter, CREDIT as PSKR_CREDIT
 from .reminders import ReminderStore, parse_schedule_time
 from .callsigns import CallsignStore
 from .kisschat_bridge import KissChatBridge
@@ -54,6 +55,13 @@ _hamqth_token_lock = threading.Lock()
 _spots_request_lock = threading.Lock()
 _spots_request_after = 0.0
 _data_cache = DataCache(os.environ.get("API_CACHE_PATH", str(Path(REMINDER_DB_PATH).with_name("api-cache.sqlite3"))))
+reporter = Reporter(
+    os.environ.get("PSKREPORTER_DB_PATH", str(Path(REMINDER_DB_PATH).with_name("pskreporter.sqlite3"))),
+    enabled=os.environ.get("PSKREPORTER_ENABLED", "true").lower() in ("1", "true", "yes", "on"),
+    wspr=os.environ.get("PSKREPORTER_WSPR", "true").lower() in ("1", "true", "yes", "on"),
+    contact=os.environ.get("PSKREPORTER_CONTACT", HAMQTH_CALLSIGN or ""),
+)
+
 
 intents = discord.Intents.default()
 intents.members = True
@@ -121,6 +129,43 @@ async def setup_hook():
         logger.info("Synced %d global application commands", len(synced))
     asyncio.create_task(reminder_dispatcher())
     asyncio.create_task(refresh_solar_cache())
+    if reporter.enabled:
+        asyncio.create_task(reception_watch())
+
+
+async def collect_member_callsigns(guild):
+    registered = await asyncio.to_thread(callsign_store.list_for_guild, guild.id)
+    names = {}
+    async for member in guild.fetch_members(limit=None):
+        if not member.bot:
+            call = registered.get(member.id) or nickname_callsign(member)
+            if call:
+                names.setdefault(call.upper(), member.display_name)
+    return names
+
+
+async def reception_watch():
+    """Maintain one filtered connection for all guilds, independent of /spots use."""
+    await client.wait_until_ready()
+    reporter.set_calls(DORC_CALLSIGNS)
+    reporter.start()
+    guild_calls = {}
+    while not client.is_closed():
+        for guild in client.guilds:
+            try:
+                guild_calls[guild.id] = await collect_member_callsigns(guild)
+            except Exception:
+                logger.warning("Could not refresh PSK Reporter watch list for guild %s", guild.id, exc_info=True)
+        guild_calls = {gid: calls for gid, calls in guild_calls.items() if client.get_guild(gid) is not None}
+        reporter.set_calls(set(DORC_CALLSIGNS).union(*(set(calls) for calls in guild_calls.values())))
+        for _ in range(60):
+            try:
+                await asyncio.to_thread(reporter.flush)
+            except Exception:
+                logger.warning("Could not persist PSK Reporter reports", exc_info=True)
+            await asyncio.sleep(5)
+            if client.is_closed():
+                break
 
 
 async def reminder_dispatcher():
@@ -471,19 +516,34 @@ def get_spots(payload, query="", member_callsigns=None, *args):
                     batches.append(missing)
             else:
                 incomplete = True
-    if not successes:
-        return error("HamQTH spots lookup failed. Please try again in a moment.")
+    reception_warning = None
+    if reporter.enabled:
+        try:
+            for spot in reporter.latest(callsigns, cutoff.timestamp()):
+                call = spot_member(spot["dxcall"], callsigns)
+                stamp = spot_timestamp(spot)
+                if call and stamp and cutoff <= stamp <= datetime.now(timezone.utc):
+                    if call not in latest or stamp > latest[call][0]:
+                        latest[call] = (stamp, spot)
+            reception_warning = reporter.status(cutoff.timestamp())
+        except Exception:
+            logger.warning("PSK Reporter storage unavailable", exc_info=True)
+            reception_warning = "PSK Reporter reception storage unavailable."
+    if not successes and not latest:
+        return error("HamQTH spots lookup failed. Please try again in a moment." +
+                     (" " + reception_warning if reception_warning else ""))
 
     def clean(value, width=64):
         return " ".join(str(value or "?").replace("`", "'").split())[:width]
 
-    header = f"Recent spots of DORC members — last {hours}h (HamQTH)"
+    header = f"Recent spots of DORC members — last {hours}h (HamQTH" + (" + PSK Reporter/WSPR)" if reporter.enabled else ")")
     rows = []
     for call, (stamp, spot) in sorted(latest.items(), key=lambda item: item[1][0], reverse=True):
         rows.append([clean(names.get(call) or call), clean(spot.get("dxcall"), 20),
                      clean(spot.get("freq"), 14), clean(spot.get("mode"), 12),
-                     clean(spot.get("spotter"), 20), stamp.strftime("%m-%d %H:%M")])
-    headings = ["Display name", "Call", "kHz", "Mode", "Spotted by", "UTC"]
+                     clean(spot.get("spotter"), 20), stamp.strftime("%m-%d %H:%M"),
+                     spot.get("source", "DX"), str(spot["snr"]) if spot.get("snr") is not None else "—"])
+    headings = ["Display name", "Call", "kHz", "Mode", "Spotted by", "UTC", "Src", "dB"]
     pages = []
     current = []
     for row in rows:
@@ -498,6 +558,8 @@ def get_spots(payload, query="", member_callsigns=None, *args):
         pages.append(header + "\n\nNo recent spots found for the configured member callsigns.")
     if failed or incomplete:
         pages.append("Warning: some HamQTH results were unavailable or capped; results may be incomplete.")
+    if reporter.enabled:
+        pages.append(PSKR_CREDIT + ("\n" + reception_warning if reception_warning else ""))
     payload.content = pages[0]
     payload.pages = pages[1:]
     return payload
@@ -769,16 +831,7 @@ async def slash_spots(interaction: discord.Interaction, hours: discord.app_comma
     member_callsigns = {}
     if interaction.guild is not None:
         try:
-            members = [member async for member in interaction.guild.fetch_members(limit=None)]
-            registered = await asyncio.to_thread(
-                callsign_store.list_for_guild, interaction.guild_id
-            )
-            for member in members:
-                if member.bot:
-                    continue
-                callsign = registered.get(member.id) or nickname_callsign(member)
-                if callsign:
-                    member_callsigns.setdefault(callsign.upper(), member.display_name)
+            member_callsigns = await collect_member_callsigns(interaction.guild)
         except Exception:
             logger.exception("Could not collect callsigns for guild %s", interaction.guild_id)
             await edit_lookup_response(

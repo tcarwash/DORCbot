@@ -4,3 +4,4 @@ python-dotenv>=1.0,<2
 requests>=2.32,<3
 tabulate>=0.9,<1
 tzdata>=2025.2,<2027
+paho-mqtt>=2.1,<3

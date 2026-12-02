@@ -119,6 +119,26 @@ HamQTH returns at most 200 reports per query, so the bot filters timestamps
 locally and retries missing callsigns when a batch is full. Upstream coverage
 is not guaranteed. `/solar` uses NOAA SWPC's public JSON feeds.
 
+### Live reception reports
+
+DORCbot combines HamQTH DX cluster spots with PSK Reporter and WSPR reception
+reports, keeping one newest report per member. The table identifies each source
+(DX, PSKR, WSPR) and displays SNR where reported. The bot subscribes to exact
+transmitting callsigns, not the global feed, over MQTT TLS using one connection.
+The member watch list refreshes every five minutes, and the newest report for
+each watched sender is persisted in `pskreporter.sqlite3` next to the reminder
+database; reports older than 24 hours are pruned. This is a live feed, not a
+historical archive: reports before subscription or during disconnects may be
+missing. Portable suffixes need their exact callsign registered/configured to
+receive MQTT reports for that variant.
+
+Set `PSKREPORTER_ENABLED=false` to disable, `PSKREPORTER_WSPR=false` to omit
+the separate WSPR feed, `PSKREPORTER_DB_PATH` to override the database path,
+or `PSKREPORTER_CONTACT` to supply a callsign in the MQTT client ID.
+
+Data from PSK Reporter by Philip Gladstone; live MQTT feed by Tom Fanning M0LTE.
+See https://www.mqtt.pskreporter.info/ for documentation and terms.
+
 ### API caching
 
 The shared SQLite cache defaults to `api-cache.sqlite3` next to the reminder
