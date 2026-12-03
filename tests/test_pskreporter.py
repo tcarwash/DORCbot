@@ -61,6 +61,22 @@ class TestReception(unittest.TestCase):
         reporter.on_connect(reporter.client, None, None, Mock(is_failure=False), None)
         self.assertEqual(len(reporter.client.subscribe.call_args.args[0]), 2)
 
+    def test_new_watched_callsign_receives_and_persists_future_spots(self):
+        reporter = Reporter(self.path)
+        reporter.client = Mock()
+        reporter.set_calls(["AG7SU"])
+        reporter.on_connect(reporter.client, None, None, Mock(is_failure=False), None)
+        reporter.set_calls(["AG7SU", "N7ABC"])
+        expected_topic = "pskr/filter/v2/+/+/N7ABC/#"
+        self.assertIn((expected_topic, 0),
+                      reporter.client.subscribe.call_args.args[0])
+        msg = Mock(topic="pskr/filter/v2/20m/FT8/N7ABC/W1AW")
+        msg.payload = json.dumps({**self.raw, "sc": "N7ABC"}).encode()
+        reporter.on_message(None, None, msg)
+        reporter.flush()
+        self.assertEqual(len(ReceptionStore(self.path).latest(
+            {"N7ABC"}, self.now - 100)), 1)
+
     def test_ingestion_only_watched_senders(self):
         reporter = Reporter(self.path)
         reporter.set_calls(["AG7SU"])

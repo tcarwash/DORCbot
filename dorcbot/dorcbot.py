@@ -105,6 +105,9 @@ def load_reaction_rules():
 
 
 reaction_rules = load_reaction_rules()
+# Rescan the guild roster periodically, or when membership/nicknames change.
+RECEPTION_ROSTER_REFRESH_SECONDS = 6 * 60 * 60
+reception_roster_changed = asyncio.Event()
 prefix_commands_enabled = os.environ.get(
     "ENABLE_PREFIX_COMMANDS", "false"
 ).lower() in {"1", "true", "yes", "on"}
@@ -147,28 +150,70 @@ async def collect_member_callsigns(guild):
     return names
 
 
+async def refresh_reception_roster(guild_calls):
+    """Update MQTT subscriptions, keeping the prior list on transient failures."""
+    for guild in client.guilds:
+        try:
+            guild_calls[guild.id] = await collect_member_callsigns(guild)
+        except Exception:
+            logger.warning("Could not refresh PSK Reporter watch list for guild %s",
+                           guild.id, exc_info=True)
+    guild_calls = {gid: calls for gid, calls in guild_calls.items()
+                   if client.get_guild(gid) is not None}
+    calls = set(DORC_CALLSIGNS)
+    for names in guild_calls.values():
+        calls.update(names)
+    reporter.set_calls(calls)
+    return guild_calls
+
+
 async def reception_watch():
-    """Maintain one filtered connection for all guilds, independent of /spots use."""
+    """Maintain continuous reception, with six-hour or event-driven roster scans."""
     await client.wait_until_ready()
     reporter.set_calls(DORC_CALLSIGNS)
     reporter.start()
     guild_calls = {}
+    next_refresh = 0.0
     while not client.is_closed():
-        for guild in client.guilds:
-            try:
-                guild_calls[guild.id] = await collect_member_callsigns(guild)
-            except Exception:
-                logger.warning("Could not refresh PSK Reporter watch list for guild %s", guild.id, exc_info=True)
-        guild_calls = {gid: calls for gid, calls in guild_calls.items() if client.get_guild(gid) is not None}
-        reporter.set_calls(set(DORC_CALLSIGNS).union(*(set(calls) for calls in guild_calls.values())))
-        for _ in range(60):
-            try:
-                await asyncio.to_thread(reporter.flush)
-            except Exception:
-                logger.warning("Could not persist PSK Reporter reports", exc_info=True)
-            await asyncio.sleep(5)
-            if client.is_closed():
-                break
+        if time.monotonic() >= next_refresh or reception_roster_changed.is_set():
+            # Changes that occur during the scan will trigger another scan.
+            reception_roster_changed.clear()
+            guild_calls = await refresh_reception_roster(guild_calls)
+            next_refresh = time.monotonic() + RECEPTION_ROSTER_REFRESH_SECONDS
+        try:
+            await asyncio.to_thread(reporter.flush)
+        except Exception:
+            logger.warning("Could not persist PSK Reporter reports", exc_info=True)
+        try:
+            await asyncio.wait_for(reception_roster_changed.wait(), timeout=5)
+        except asyncio.TimeoutError:
+            pass
+
+
+@client.event
+async def on_member_update(before, after):
+    if before.display_name != after.display_name:
+        reception_roster_changed.set()
+
+
+@client.event
+async def on_member_join(member):
+    reception_roster_changed.set()
+
+
+@client.event
+async def on_member_remove(member):
+    reception_roster_changed.set()
+
+
+@client.event
+async def on_guild_join(guild):
+    reception_roster_changed.set()
+
+
+@client.event
+async def on_guild_remove(guild):
+    reception_roster_changed.set()
 
 
 async def reminder_dispatcher():
@@ -874,6 +919,10 @@ async def slash_spots(interaction: discord.Interaction, hours: discord.app_comma
                 embeds=[],
             )
             return
+    # A fresh /spots lookup may discover a callsign before the scheduled roster
+    # scan or a Discord member-update event; subscribe to future live reports.
+    if reporter.enabled and not set(member_callsigns).issubset(reporter.calls):
+        reception_roster_changed.set()
     await send_command_result(interaction, get_spots, str(hours), member_callsigns)
 
 
@@ -925,6 +974,7 @@ async def callsign_set(interaction: discord.Interaction, callsign: str):
     await asyncio.to_thread(
         callsign_store.set, interaction.guild_id, interaction.user.id, callsign
     )
+    reception_roster_changed.set()
     await interaction.response.send_message(
         f"Your callsign is set to **{callsign}** for this server.", ephemeral=True
     )
@@ -944,8 +994,8 @@ async def callsign_show(interaction: discord.Interaction):
         message = f"Your registered callsign is **{callsign}**."
     else:
         message = (
-            "You don't have a registered callsign. DORCbot will use the second "
-            "word of your server nickname, or set one with `/callsign set`."
+            "You don't have a registered callsign. DORCbot will detect callsigns "
+            "in your server display name, or set one with `/callsign set`."
         )
     await interaction.response.send_message(message, ephemeral=True)
 
@@ -960,6 +1010,8 @@ async def callsign_clear(interaction: discord.Interaction):
     removed = await asyncio.to_thread(
         callsign_store.remove, interaction.guild_id, interaction.user.id
     )
+    if removed:
+        reception_roster_changed.set()
     message = (
         "Your registered callsign was cleared. DORCbot will use your nickname if it contains one."
         if removed else "You don't have a registered callsign."

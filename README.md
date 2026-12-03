@@ -118,6 +118,10 @@ in groups of at most 30 and paced at HamQTH's requested 15-second interval.
 Use `/spots hours:5` to show each callsign's newest spot in the last five hours;
 the default is one hour, and the maximum is 24. Only spotted members appear,
 with Discord display names when known. Longer lists are split into messages.
+PSK Reporter reports are collected continuously and read from SQLite; `/spots`
+does not poll PSK Reporter. HamQTH DX spots are still fetched or cached when
+the command runs, and their rate limit can delay responses. New MQTT
+subscriptions collect reports from that point forward, not retroactively.
 HamQTH returns at most 200 reports per query, so the bot filters timestamps
 locally and retries missing callsigns when a batch is full. Upstream coverage
 is not guaranteed. `/solar` uses NOAA SWPC's public JSON feeds.
@@ -128,9 +132,12 @@ DORCbot combines HamQTH DX cluster spots with PSK Reporter and WSPR reception
 reports, keeping the newest report per tracked callsign. The table identifies each source
 (DX, PSKR, WSPR) and displays SNR where reported. The bot subscribes to exact
 transmitting callsigns, not the global feed, over MQTT TLS using one connection.
-The member watch list refreshes every five minutes, and the newest report for
-each watched sender is persisted in `pskreporter.sqlite3` next to the reminder
-database; reports older than 24 hours are pruned. This is a live feed, not a
+The member watch list refreshes at startup and every six hours, or immediately
+after member joins/leaves, display-name edits, and callsign registration updates.
+A `/spots` lookup also triggers an early watch-list refresh if it discovers
+new callsigns. The newest report for each watched sender is persisted in
+`pskreporter.sqlite3` next to the reminder database; reports older than 24
+hours are pruned. This is a live feed, not a
 historical archive: reports before subscription or during disconnects may be
 missing. Portable suffixes need their exact callsign registered/configured to
 receive MQTT reports for that variant.

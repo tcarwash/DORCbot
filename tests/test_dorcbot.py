@@ -225,7 +225,69 @@ class TestMemberCallsigns(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(names, {"W7XYZ": "Tyler AG7SU/N7ABC"})
 
 
-class TestLookupInteractions(unittest.IsolatedAsyncioTestCase):
+class TestReceptionRoster(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        dorcbot.reception_roster_changed.clear()
+
+    def tearDown(self):
+        dorcbot.reception_roster_changed.clear()
+
+    async def test_refresh_merges_guild_calls_and_preserves_on_failure(self):
+        first, second = Mock(id=1), Mock(id=2)
+        fake_client = Mock(guilds=[first, second])
+        fake_client.get_guild.side_effect = lambda gid: first if gid == 1 else second
+        with patch.object(dorcbot, "client", fake_client), \
+             patch.object(dorcbot, "DORC_CALLSIGNS", ["W1AW"]), \
+             patch.object(dorcbot, "collect_member_callsigns",
+                          new_callable=AsyncMock) as collect, \
+             patch.object(dorcbot.reporter, "set_calls") as watch:
+            collect.side_effect = [{"AG7SU": "Tyler"}, RuntimeError("Discord offline")]
+            state = await dorcbot.refresh_reception_roster({2: {"N7ABC": "Alice"}})
+            self.assertEqual(state, {1: {"AG7SU": "Tyler"}, 2: {"N7ABC": "Alice"}})
+            watch.assert_called_once_with({"W1AW", "AG7SU", "N7ABC"})
+
+    async def test_member_events_prompt_refresh(self):
+        before = Mock(display_name="Tyler AG7SU")
+        after = Mock(display_name="Tyler :: AG7SU")
+        await dorcbot.on_member_update(before, before)
+        self.assertFalse(dorcbot.reception_roster_changed.is_set())
+        await dorcbot.on_member_update(before, after)
+        self.assertTrue(dorcbot.reception_roster_changed.is_set())
+        for handler in (dorcbot.on_member_join, dorcbot.on_member_remove,
+                        dorcbot.on_guild_join, dorcbot.on_guild_remove):
+            dorcbot.reception_roster_changed.clear()
+            await handler(Mock())
+            self.assertTrue(dorcbot.reception_roster_changed.is_set())
+
+    async def test_spots_refreshes_newly_discovered_callsign(self):
+        interaction = Mock(guild=Mock(id=42), guild_id=42)
+        with patch.object(dorcbot.reporter, "enabled", True), \
+             patch.object(dorcbot.reporter, "calls", {"AG7SU"}), \
+             patch.object(dorcbot, "acknowledge_lookup",
+                          new_callable=AsyncMock, return_value=True), \
+             patch.object(dorcbot, "collect_member_callsigns",
+                          new_callable=AsyncMock,
+                          return_value={"AG7SU": "Tyler", "N7ABC": "Alice"}), \
+             patch.object(dorcbot, "send_command_result",
+                          new_callable=AsyncMock) as send:
+            await dorcbot.slash_spots.callback(interaction)
+            self.assertTrue(dorcbot.reception_roster_changed.is_set())
+            send.assert_awaited_once()
+
+    async def test_registered_callsign_updates_prompt_refresh(self):
+        interaction = Mock(guild_id=1, user=Mock(id=2))
+        interaction.response.send_message = AsyncMock()
+        with patch.object(dorcbot.callsign_store, "set") as save, \
+             patch.object(dorcbot.callsign_store, "remove", return_value=True) as remove:
+            await dorcbot.callsign_set.callback(interaction, "ag7su")
+            save.assert_called_once_with(1, 2, "AG7SU")
+            self.assertTrue(dorcbot.reception_roster_changed.is_set())
+            dorcbot.reception_roster_changed.clear()
+            await dorcbot.callsign_clear.callback(interaction)
+            remove.assert_called_once_with(1, 2)
+            self.assertTrue(dorcbot.reception_roster_changed.is_set())
+
+
     def interaction(self, acknowledged=False):
         interaction = Mock()
         interaction.created_at = dorcbot.discord.utils.utcnow()
