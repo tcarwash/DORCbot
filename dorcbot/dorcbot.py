@@ -264,22 +264,19 @@ def usercall(user):
 
 
 def nickname_callsigns(user):
-    """Extract full callsigns from Name CALL/ALT or Name-CALL/ALT nicknames."""
+    """Find callsigns separated by whitespace, punctuation, or symbols."""
     display_name = getattr(user, "display_name", "").strip()
     if not display_name:
         return []
-    # Names can contain spaces or hyphens. A nickname consisting solely of
-    # a callsign (or slash-separated callsigns) is valid too.
-    groups = re.split(r"[\s\-–—]+", display_name)
-    if len(groups) > 1:
-        groups = groups[1:]
+    # Treat any run of non-letter/digit characters (including underscores,
+    # emoji, whitespace, and slashes) as a separator. Keep the first token
+    # so bare CALL/ALT nicknames retain both callsigns.
     calls = []
-    for group in groups:
-        for part in group.split("/"):
-            candidate = part.strip("()[]{}.,").upper()
-            match = shared.isvalidcallformat(candidate)
-            if match and match.group(0) == candidate and candidate not in calls:
-                calls.append(candidate)
+    for part in re.split(r"[\W_]+", display_name):
+        candidate = part.upper()
+        match = shared.isvalidcallformat(candidate)
+        if match and match.group(0) == candidate and candidate not in calls:
+            calls.append(candidate)
     return calls
 
 

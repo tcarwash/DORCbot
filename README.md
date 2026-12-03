@@ -54,9 +54,11 @@ REACTION_RULES={"\\bCQ\\b":"📻","\\b73\\b":"👋"}
 Restart the bot after changing the rules. Use `(?i)` at the start of a pattern
 for case-insensitive matching, such as `(?i)\\bcq\\b`.
 
-`/spots` extracts callsigns from member display names such as `Tyler AG7SU`,
-`Tyler-AG7SU`, and `Tyler AG7SU/N7ABC` (both calls are tracked). Standalone
-callsign nicknames work too. `/muf` uses the first recognized callsign.
+`/spots` extracts callsigns from member display names with any combination
+of spaces, punctuation, or symbols between names and callsigns, such as
+`Tyler AG7SU`, `Tyler::AG7SU`, `Tyler📻AG7SU`, and `Tyler AG7SU/N7ABC`
+(both calls are tracked). Standalone callsign nicknames work too. `/muf` uses
+the first recognized callsign.
 A member's `/callsign set` registration takes precedence over all nickname-derived
 callsigns; `/callsign clear` returns to nickname detection. Enable **Guild Members
 Intent** in the Developer Portal for nickname scanning. `DORC_CALLSIGNS` can still
