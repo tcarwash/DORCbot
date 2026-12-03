@@ -137,10 +137,13 @@ async def collect_member_callsigns(guild):
     registered = await asyncio.to_thread(callsign_store.list_for_guild, guild.id)
     names = {}
     async for member in guild.fetch_members(limit=None):
-        if not member.bot:
-            call = registered.get(member.id) or nickname_callsign(member)
-            if call:
-                names.setdefault(call.upper(), member.display_name)
+        if member.bot:
+            continue
+        # An explicit registration overrides nickname-derived callsigns.
+        calls = ([registered[member.id]] if member.id in registered
+                 else nickname_callsigns(member))
+        for call in calls:
+            names.setdefault(call.upper(), member.display_name)
     return names
 
 
@@ -260,14 +263,30 @@ def usercall(user):
         return None
 
 
+def nickname_callsigns(user):
+    """Extract full callsigns from Name CALL/ALT or Name-CALL/ALT nicknames."""
+    display_name = getattr(user, "display_name", "").strip()
+    if not display_name:
+        return []
+    # Names can contain spaces or hyphens. A nickname consisting solely of
+    # a callsign (or slash-separated callsigns) is valid too.
+    groups = re.split(r"[\s\-–—]+", display_name)
+    if len(groups) > 1:
+        groups = groups[1:]
+    calls = []
+    for group in groups:
+        for part in group.split("/"):
+            candidate = part.strip("()[]{}.,").upper()
+            match = shared.isvalidcallformat(candidate)
+            if match and match.group(0) == candidate and candidate not in calls:
+                calls.append(candidate)
+    return calls
+
+
 def nickname_callsign(user):
-    """Use the second nickname word as the callsign, matching the /muf convention."""
-    words = getattr(user, "display_name", "").split()
-    if len(words) < 2:
-        return None
-    candidate = words[1].upper()
-    match = shared.isvalidcallformat(candidate)
-    return candidate if match and match.group(0) == candidate else None
+    """Primary callsign for lookups such as /muf."""
+    calls = nickname_callsigns(user)
+    return calls[0] if calls else None
 
 
 def fetch_spots_http(url, params):
@@ -457,6 +476,17 @@ def spot_member(dxcall, callsigns):
                  if call in dxcall.split("/")), None)
 
 
+def append_page_note(pages, note, limit=1850):
+    """Keep brief credits and warnings with the last results page if possible."""
+    if not note:
+        return
+    candidate = pages[-1] + "\n\n" + note if pages else note
+    if not pages or len(candidate.encode("utf-16-le")) // 2 > limit:
+        pages.append(note)
+    else:
+        pages[-1] = candidate
+
+
 def get_spots(payload, query="", member_callsigns=None, *args):
     try:
         hours = int(query or 1)
@@ -556,10 +586,14 @@ def get_spots(payload, query="", member_callsigns=None, *args):
         pages.append(header + "\n\n" + tabulate(current, headings))
     if not pages:
         pages.append(header + "\n\nNo recent spots found for the configured member callsigns.")
-    if failed or incomplete:
-        pages.append("Warning: some HamQTH results were unavailable or capped; results may be incomplete.")
+    notes = []
     if reporter.enabled:
-        pages.append(PSKR_CREDIT + ("\n" + reception_warning if reception_warning else ""))
+        notes.append(PSKR_CREDIT)
+        if reception_warning:
+            notes.append(reception_warning)
+    if failed or incomplete:
+        notes.append("Warning: some HamQTH results were unavailable or capped; results may be incomplete.")
+    append_page_note(pages, "\n".join(notes))
     payload.content = pages[0]
     payload.pages = pages[1:]
     return payload
@@ -789,8 +823,8 @@ def run_lookup(function, payload, query, *args):
         if notices:
             warning = "Warning: " + "; ".join(sorted(notices))
             if getattr(result, "pages", None):
-                result.pages.append(warning)
-            elif len(result.content) + len(warning) < 1900:
+                append_page_note(result.pages, warning)
+            elif len((result.content + "\n\n" + warning).encode("utf-16-le")) // 2 <= 1850:
                 result.content += "\n\n" + warning
             else:
                 result.pages = [warning]

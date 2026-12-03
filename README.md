@@ -54,12 +54,13 @@ REACTION_RULES={"\\bCQ\\b":"📻","\\b73\\b":"👋"}
 Restart the bot after changing the rules. Use `(?i)` at the start of a pattern
 for case-insensitive matching, such as `(?i)\\bcq\\b`.
 
-`/spots` reads callsigns from the second word of each member's server nickname,
-using the same convention as `/muf` (for example, `Tyler AG7SU`). A member's
-`/callsign set` registration takes precedence over their nickname;
-`/callsign clear` returns to nickname detection. Enable **Guild Members
-Intent** in the Developer Portal for nickname scanning. `DORC_CALLSIGNS` can still supply extra
-callsigns that are not tied to a server member.
+`/spots` extracts callsigns from member display names such as `Tyler AG7SU`,
+`Tyler-AG7SU`, and `Tyler AG7SU/N7ABC` (both calls are tracked). Standalone
+callsign nicknames work too. `/muf` uses the first recognized callsign.
+A member's `/callsign set` registration takes precedence over all nickname-derived
+callsigns; `/callsign clear` returns to nickname detection. Enable **Guild Members
+Intent** in the Developer Portal for nickname scanning. `DORC_CALLSIGNS` can still
+supply extra callsigns that are not tied to a server member.
 
 Slash commands sync globally by default, and Discord may take time to show
 global commands. For immediate availability in one server, set
@@ -122,7 +123,7 @@ is not guaranteed. `/solar` uses NOAA SWPC's public JSON feeds.
 ### Live reception reports
 
 DORCbot combines HamQTH DX cluster spots with PSK Reporter and WSPR reception
-reports, keeping one newest report per member. The table identifies each source
+reports, keeping the newest report per tracked callsign. The table identifies each source
 (DX, PSKR, WSPR) and displays SNR where reported. The bot subscribes to exact
 transmitting callsigns, not the global feed, over MQTT TLS using one connection.
 The member watch list refreshes every five minutes, and the newest report for

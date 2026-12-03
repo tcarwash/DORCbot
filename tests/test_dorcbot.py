@@ -98,7 +98,7 @@ class testSpots(CacheTestCase):
         with patch.object(dorcbot, "DORC_CALLSIGNS", []):
             result = dorcbot.get_spots(dorcbot.Payload(), member_callsigns=[f"K{i}AAA" for i in range(31)])
         self.assertIn("K9AAA", result.content)
-        self.assertIn("incomplete", " ".join(result.pages))
+        self.assertIn("incomplete", " ".join([result.content, *result.pages]))
 
     @patch("dorcbot.dorcbot.cached_json")
     def test_pskr_merges_newest_and_survives_hamqth_failure(self, lookup):
@@ -116,13 +116,105 @@ class testSpots(CacheTestCase):
             lookup.side_effect = dorcbot.requests.Timeout()
             fallback = dorcbot.get_spots(dorcbot.Payload(), "5", {"AG7SU": "Member"})
             self.assertIn("PSKR", fallback.content)
-            self.assertIn("incomplete", " ".join(fallback.pages))
+            self.assertIn("incomplete", " ".join([fallback.content, *fallback.pages]))
+
+    @patch("dorcbot.dorcbot.cached_json")
+    def test_pskr_credit_stays_in_single_spots_reply(self, lookup):
+        lookup.return_value = {"spots": [{"dxcall": "AG7SU", "time": recent(5)}]}
+        with patch.object(dorcbot.reporter, "enabled", True), \
+             patch.object(dorcbot.reporter, "latest", return_value=[]), \
+             patch.object(dorcbot.reporter, "status", return_value=None), \
+             patch.object(dorcbot, "DORC_CALLSIGNS", []):
+            result = dorcbot.get_spots(dorcbot.Payload(), "1", {"AG7SU": "Tyler AG7SU"})
+        self.assertIn(dorcbot.PSKR_CREDIT, result.content)
+        self.assertIn("Tyler AG7SU", result.content)
+        self.assertEqual(result.pages, [])
+
+    @patch("dorcbot.dorcbot.cached_json")
+    def test_pskr_credit_on_last_page_without_extra_followup(self, lookup):
+        lookup.side_effect = lambda key, url, params, **kwargs: {
+            "spots": [{"dxcall": call, "time": recent(5)}
+                      for call in params["calls"].split(",")]}
+        names = {f"K{i}AAA": "Long member name " + str(i) for i in range(61)}
+        with patch.object(dorcbot.reporter, "enabled", True), \
+             patch.object(dorcbot.reporter, "latest", return_value=[]), \
+             patch.object(dorcbot.reporter, "status", return_value=None), \
+             patch.object(dorcbot, "DORC_CALLSIGNS", []):
+            result = dorcbot.get_spots(dorcbot.Payload(), "1", names)
+        all_pages = [result.content, *result.pages]
+        self.assertGreater(len(all_pages), 1)
+        self.assertEqual(sum(dorcbot.PSKR_CREDIT in page for page in all_pages), 1)
+        self.assertTrue(all(len(page.encode("utf-16-le")) // 2 <= 1850 for page in all_pages))
+
+    @patch("dorcbot.dorcbot.cached_json")
+    def test_alternate_callsign_spot_uses_member_display_name(self, lookup):
+        lookup.return_value = {"spots": [{"dxcall": "N7ABC", "time": recent(3)}]}
+        names = {"AG7SU": "Tyler AG7SU/N7ABC", "N7ABC": "Tyler AG7SU/N7ABC"}
+        with patch.object(dorcbot, "DORC_CALLSIGNS", []):
+            result = dorcbot.get_spots(dorcbot.Payload(), "1", names)
+        self.assertIn("N7ABC", result.content)
+        self.assertIn("Tyler AG7SU/N7ABC", result.content)
+        self.assertEqual(result.pages, [])
+        self.assertEqual(lookup.call_args.args[2]["calls"], "AG7SU,N7ABC")
 
     @patch("dorcbot.dorcbot.cached_json", side_effect=dorcbot.requests.Timeout())
     def test_spots_all_failed(self, lookup):
         with patch.object(dorcbot, "DORC_CALLSIGNS", ["AG7SU"]):
             result = dorcbot.get_spots(dorcbot.Payload())
         self.assertIn("lookup failed", result.embed.description)
+
+
+class TestNicknameCallsigns(unittest.TestCase):
+    def test_supported_nickname_formats(self):
+        examples = {
+            "Tyler AG7SU": ["AG7SU"],
+            "Tyler-AG7SU": ["AG7SU"],
+            "Tyler AG7SU/N7ABC": ["AG7SU", "N7ABC"],
+            "Tyler-AG7SU/N7ABC": ["AG7SU", "N7ABC"],
+            "Mary-Jane AG7SU/N7ABC": ["AG7SU", "N7ABC"],
+            "Tyler ag7su/n7abc": ["AG7SU", "N7ABC"],
+            "AG7SU": ["AG7SU"],
+            "AG7SU/N7ABC": ["AG7SU", "N7ABC"],
+            "Tyler AG7SU/AG7SU": ["AG7SU"],
+            "Tyler AG7SU/P": ["AG7SU"],
+            "Tyler": [],
+            "Tyler CALLSIGN/ALT_CALLSIGN": [],
+            "Tyler AG7SUgarbage": [],
+            "Tyler 12345": [],
+        }
+        for display_name, expected in examples.items():
+            with self.subTest(display_name=display_name):
+                user = Mock(display_name=display_name)
+                self.assertEqual(dorcbot.nickname_callsigns(user), expected)
+                self.assertEqual(dorcbot.nickname_callsign(user),
+                                 expected[0] if expected else None)
+
+
+class TestMemberCallsigns(unittest.IsolatedAsyncioTestCase):
+    async def test_aliases_populate_spots_and_watch_list(self):
+        members = [
+            Mock(id=1, bot=False, display_name="Tyler-AG7SU/N7ABC"),
+            Mock(id=2, bot=False, display_name="Alice K7XYZ"),
+            Mock(id=3, bot=True, display_name="Bot N0BOT"),
+        ]
+        async def fetch_members():
+            for member in members:
+                yield member
+        guild = Mock(id=123, fetch_members=Mock(side_effect=lambda limit: fetch_members()))
+        with patch.object(dorcbot.callsign_store, "list_for_guild", return_value={}):
+            names = await dorcbot.collect_member_callsigns(guild)
+        self.assertEqual(names, {"AG7SU": "Tyler-AG7SU/N7ABC",
+                                 "N7ABC": "Tyler-AG7SU/N7ABC",
+                                 "K7XYZ": "Alice K7XYZ"})
+
+    async def test_registration_overrides_nickname_aliases(self):
+        async def fetch_members():
+            yield Mock(id=1, bot=False, display_name="Tyler AG7SU/N7ABC")
+        guild = Mock(id=123, fetch_members=Mock(side_effect=lambda limit: fetch_members()))
+        with patch.object(dorcbot.callsign_store, "list_for_guild",
+                          return_value={1: "W7XYZ"}):
+            names = await dorcbot.collect_member_callsigns(guild)
+        self.assertEqual(names, {"W7XYZ": "Tyler AG7SU/N7ABC"})
 
 
 class TestLookupInteractions(unittest.IsolatedAsyncioTestCase):
@@ -150,6 +242,15 @@ class TestLookupInteractions(unittest.IsolatedAsyncioTestCase):
         await dorcbot.send_command_result(interaction, lookup)
         interaction.edit_original_response.assert_awaited_once_with(content="```solar data```")
         interaction.response.send_message.assert_not_awaited()
+
+    async def test_single_page_spots_has_no_followup(self):
+        interaction = self.interaction()
+        interaction.followup.send = AsyncMock()
+        lookup = Mock(return_value=dorcbot.Payload(
+            content="Spots table\n\n" + dorcbot.PSKR_CREDIT))
+        await dorcbot.send_command_result(interaction, lookup)
+        interaction.edit_original_response.assert_awaited_once()
+        interaction.followup.send.assert_not_awaited()
 
     async def test_already_deferred(self):
         interaction = self.interaction(acknowledged=True)
