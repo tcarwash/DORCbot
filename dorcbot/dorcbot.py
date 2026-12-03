@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 from . import kc2g, shared
 from .cache import DataCache, warnings as cache_warnings
 from .pskreporter import Reporter, CREDIT as PSKR_CREDIT
+from .hamqth_spots import HamQTHSpotStore
 from .reminders import ReminderStore, parse_schedule_time
 from .callsigns import CallsignStore
 from .kisschat_bridge import KissChatBridge
@@ -55,6 +56,16 @@ _hamqth_token_lock = threading.Lock()
 _spots_request_lock = threading.Lock()
 _spots_request_after = 0.0
 _data_cache = DataCache(os.environ.get("API_CACHE_PATH", str(Path(REMINDER_DB_PATH).with_name("api-cache.sqlite3"))))
+HAMQTH_SPOTS_REFRESH_SECONDS = max(60, int(os.environ.get("HAMQTH_SPOTS_REFRESH_SECONDS", "300")))
+hamqth_spots = HamQTHSpotStore(
+    os.environ.get("HAMQTH_SPOTS_DB_PATH",
+                   str(Path(REMINDER_DB_PATH).with_name("hamqth-spots.sqlite3"))))
+hamqth_watched_calls = set(DORC_CALLSIGNS)
+hamqth_watch_changed = asyncio.Event()
+# Most recently completed Discord roster scan; read without fetching members on
+# every /spots invocation.
+guild_calls_snapshot = {}
+guild_roster_errors = set()
 reporter = Reporter(
     os.environ.get("PSKREPORTER_DB_PATH", str(Path(REMINDER_DB_PATH).with_name("pskreporter.sqlite3"))),
     enabled=os.environ.get("PSKREPORTER_ENABLED", "true").lower() in ("1", "true", "yes", "on"),
@@ -132,8 +143,9 @@ async def setup_hook():
         logger.info("Synced %d global application commands", len(synced))
     asyncio.create_task(reminder_dispatcher())
     asyncio.create_task(refresh_solar_cache())
-    if reporter.enabled:
-        asyncio.create_task(reception_watch())
+    # Roster and HamQTH refreshes run even when the PSK Reporter feed is disabled.
+    asyncio.create_task(reception_watch())
+    asyncio.create_task(hamqth_spot_watch())
 
 
 async def collect_member_callsigns(guild):
@@ -151,27 +163,38 @@ async def collect_member_callsigns(guild):
 
 
 async def refresh_reception_roster(guild_calls):
-    """Update MQTT subscriptions, keeping the prior list on transient failures."""
+    """Update subscriber lists, preserving prior data on transient failures."""
+    errors = set()
     for guild in client.guilds:
         try:
             guild_calls[guild.id] = await collect_member_callsigns(guild)
         except Exception:
-            logger.warning("Could not refresh PSK Reporter watch list for guild %s",
+            errors.add(guild.id)
+            logger.warning("Could not refresh member callsigns for guild %s",
                            guild.id, exc_info=True)
+    global guild_roster_errors
+    guild_roster_errors = errors
     guild_calls = {gid: calls for gid, calls in guild_calls.items()
                    if client.get_guild(gid) is not None}
+    global guild_calls_snapshot
+    guild_calls_snapshot = {gid: dict(names) for gid, names in guild_calls.items()}
     calls = set(DORC_CALLSIGNS)
     for names in guild_calls.values():
         calls.update(names)
     reporter.set_calls(calls)
+    global hamqth_watched_calls
+    if calls != hamqth_watched_calls:
+        hamqth_watched_calls = calls
+        hamqth_watch_changed.set()
     return guild_calls
 
 
 async def reception_watch():
     """Maintain continuous reception, with six-hour or event-driven roster scans."""
     await client.wait_until_ready()
-    reporter.set_calls(DORC_CALLSIGNS)
-    reporter.start()
+    if reporter.enabled:
+        reporter.set_calls(DORC_CALLSIGNS)
+        reporter.start()
     guild_calls = {}
     next_refresh = 0.0
     while not client.is_closed():
@@ -179,11 +202,14 @@ async def reception_watch():
             # Changes that occur during the scan will trigger another scan.
             reception_roster_changed.clear()
             guild_calls = await refresh_reception_roster(guild_calls)
-            next_refresh = time.monotonic() + RECEPTION_ROSTER_REFRESH_SECONDS
-        try:
-            await asyncio.to_thread(reporter.flush)
-        except Exception:
-            logger.warning("Could not persist PSK Reporter reports", exc_info=True)
+            # Retry transient member-list errors in five minutes, not six hours.
+            next_refresh = time.monotonic() + (
+                300 if guild_roster_errors else RECEPTION_ROSTER_REFRESH_SECONDS)
+        if reporter.enabled:
+            try:
+                await asyncio.to_thread(reporter.flush)
+            except Exception:
+                logger.warning("Could not persist PSK Reporter reports", exc_info=True)
         try:
             await asyncio.wait_for(reception_roster_changed.wait(), timeout=5)
         except asyncio.TimeoutError:
@@ -518,6 +544,108 @@ def spot_member(dxcall, callsigns):
                  if call in dxcall.split("/")), None)
 
 
+def fetch_hamqth_spots(calls):
+    """Run a paced background scan, keeping one newest DX spot per callsign."""
+    calls = sorted(set(calls))
+    if not calls:
+        return 0, 0
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(hours=24)
+    latest = {}
+    failed = 0
+    successes = 0
+    incomplete = False
+    batches = [calls[i:i + 30] for i in range(0, len(calls), 30)]
+    # A saturated 200-result response can require splitting batches. Keep
+    # background scans bounded so extreme DX activity cannot monopolize the
+    # worker for tens of minutes; any uncovered calls are retried next cycle.
+    request_budget = max(6, min(16, len(batches) * 4))
+    attempted = 0
+    while batches:
+        if attempted >= request_budget:
+            incomplete = True
+            break
+        batch = batches.pop(0)
+        attempted += 1
+        try:
+            response = fetch_spots_http(f"{HAMQTH_API}/spots",
+                                        {"calls": ",".join(batch), "limit": 200})
+            response.raise_for_status()
+            data = response.json()
+            if not isinstance(data, dict) or not isinstance(data.get("spots"), list):
+                raise ValueError("Invalid HamQTH spots response")
+        except (requests.RequestException, ValueError):
+            failed += 1
+            logger.warning("HamQTH background spots batch failed", exc_info=True)
+            continue
+        successes += 1
+        timestamps = []
+        for spot in data["spots"]:
+            if not isinstance(spot, dict):
+                continue
+            stamp = spot_timestamp(spot)
+            if stamp is None:
+                continue
+            timestamps.append(stamp)
+            call = spot_member(spot.get("dxcall", ""), batch)
+            if call and cutoff <= stamp <= now:
+                if call not in latest or stamp > latest[call][0]:
+                    latest[call] = (stamp, spot)
+        # Avoid silent truncation when a 200-result batch is dominated by a
+        # very active callsign. Requery missing calls in smaller groups.
+        missing = [call for call in batch if call not in latest]
+        if missing and len(data["spots"]) >= 200 and (
+                not timestamps or min(timestamps) > cutoff):
+            if len(batch) > 1:
+                if len(missing) == len(batch):
+                    middle = len(batch) // 2
+                    batches.extend([batch[:middle], batch[middle:]])
+                else:
+                    batches.append(missing)
+            else:
+                incomplete = True
+    hamqth_spots.save(
+        [(call, stamp.timestamp(), spot) for call, (stamp, spot) in latest.items()],
+        successes, failed, incomplete)
+    logger.info("HamQTH background refresh: %d watched, %d spots, "
+                "%d successful batches, %d failed batches, incomplete=%s",
+                len(calls), len(latest), successes, failed, incomplete)
+    return successes, failed
+
+
+async def hamqth_spot_watch():
+    """Poll HamQTH separately; /spots only reads the saved SQLite results."""
+    await client.wait_until_ready()
+    next_full_poll = 0.0
+    previously_covered = set()
+    while not client.is_closed():
+        calls = set(hamqth_watched_calls)
+        new_calls = calls - previously_covered
+        periodic = time.monotonic() >= next_full_poll
+        due = sorted(calls if periodic else new_calls)
+        hamqth_watch_changed.clear()
+        if due:
+            try:
+                successes, failed = await asyncio.to_thread(fetch_hamqth_spots, due)
+            except Exception:
+                logger.exception("HamQTH background refresh unexpectedly failed")
+                successes, failed = 0, 1
+            previously_covered.update(due)
+            previously_covered.intersection_update(calls)
+            if periodic:
+                next_full_poll = time.monotonic() + (
+                    60 if failed and not successes else HAMQTH_SPOTS_REFRESH_SECONDS)
+        elif periodic:
+            next_full_poll = time.monotonic() + HAMQTH_SPOTS_REFRESH_SECONDS
+        # The poll interval is intentionally independent of the six-hour
+        # member roster refresh interval.
+        timeout = min(10, max(0.1, next_full_poll - time.monotonic()))
+        try:
+            await asyncio.wait_for(hamqth_watch_changed.wait(), timeout=timeout)
+        except asyncio.TimeoutError:
+            pass
+
+
 def append_page_note(pages, note, limit=1850):
     """Keep brief credits and warnings with the last results page if possible."""
     if not note:
@@ -545,49 +673,16 @@ def get_spots(payload, query="", member_callsigns=None, *args):
     now = datetime.now(timezone.utc)
     cutoff = now - timedelta(hours=hours)
     latest = {}
-    failed = 0
-    incomplete = False
-    successes = 0
-    # A full batch can hide quieter members. Requery only missing callsigns
-    # if the upstream result cap prevented covering the requested time window.
-    batches = [callsigns[i:i + 30] for i in range(0, len(callsigns), 30)]
-    while batches:
-        batch = batches.pop(0)
-        calls = ",".join(batch)
-        try:
-            response = cached_json(
-                f"spots:{calls}", f"{HAMQTH_API}/spots",
-                {"calls": calls, "limit": 200}, ttl=60, stale=900,
-                validate=lambda data: isinstance(data, dict) and isinstance(data.get("spots"), list),
-            )
-            if not isinstance(response, dict) or not isinstance(response.get("spots"), list):
-                raise ValueError("Invalid HamQTH spots response")
-        except (requests.RequestException, ValueError):
-            failed += 1
-            logger.warning("HamQTH spots batch failed")
-            continue
-        successes += 1
-        timestamps = []
-        for spot in response["spots"]:
-            if not isinstance(spot, dict):
-                continue
+    hamqth_warning = None
+    try:
+        for call, spot in hamqth_spots.latest(callsigns, cutoff.timestamp()):
             stamp = spot_timestamp(spot)
-            if stamp is None:
-                continue
-            timestamps.append(stamp)
-            call = spot_member(spot.get("dxcall", ""), batch)
-            if call and cutoff <= stamp <= datetime.now(timezone.utc) and (call not in latest or stamp > latest[call][0]):
+            if stamp and cutoff <= stamp <= now:
                 latest[call] = (stamp, spot)
-        missing = [call for call in batch if call not in latest]
-        if missing and len(response["spots"]) >= 200 and (not timestamps or min(timestamps) > cutoff):
-            if len(batch) > 1:
-                if len(missing) == len(batch):
-                    half = len(batch) // 2
-                    batches.extend([batch[:half], batch[half:]])
-                else:
-                    batches.append(missing)
-            else:
-                incomplete = True
+        hamqth_warning = hamqth_spots.status(refresh_seconds=HAMQTH_SPOTS_REFRESH_SECONDS)
+    except Exception:
+        logger.warning("HamQTH cached spots unavailable", exc_info=True)
+        hamqth_warning = "HamQTH cached spot storage is unavailable."
     reception_warning = None
     if reporter.enabled:
         try:
@@ -601,10 +696,6 @@ def get_spots(payload, query="", member_callsigns=None, *args):
         except Exception:
             logger.warning("PSK Reporter storage unavailable", exc_info=True)
             reception_warning = "PSK Reporter reception storage unavailable."
-    if not successes and not latest:
-        return error("HamQTH spots lookup failed. Please try again in a moment." +
-                     (" " + reception_warning if reception_warning else ""))
-
     def clean(value, width=64):
         return " ".join(str(value or "?").replace("`", "'").split())[:width]
 
@@ -633,8 +724,8 @@ def get_spots(payload, query="", member_callsigns=None, *args):
         notes.append(PSKR_CREDIT)
         if reception_warning:
             notes.append(reception_warning)
-    if failed or incomplete:
-        notes.append("Warning: some HamQTH results were unavailable or capped; results may be incomplete.")
+    if hamqth_warning:
+        notes.append(hamqth_warning)
     append_page_note(pages, "\n".join(notes))
     payload.content = pages[0]
     payload.pages = pages[1:]
@@ -906,23 +997,19 @@ async def slash_spots(interaction: discord.Interaction, hours: discord.app_comma
         return
     member_callsigns = {}
     if interaction.guild is not None:
-        try:
-            member_callsigns = await collect_member_callsigns(interaction.guild)
-        except Exception:
-            logger.exception("Could not collect callsigns for guild %s", interaction.guild_id)
-            await edit_lookup_response(
-                interaction,
-                content=(
-                    "I couldn't read the server member list. Enable the Guild Members intent "
-                    "for DORCbot in the Discord Developer Portal, then restart it."
-                ),
-                embeds=[],
-            )
+        if interaction.guild.id not in guild_calls_snapshot:
+            reception_roster_changed.set()
+            message = ("I couldn't read the server member list. Check the "
+                       "Guild Members intent and Discord connectivity; the "
+                       "background scan will retry."
+                       if interaction.guild.id in guild_roster_errors
+                       else "The member callsign list is loading. "
+                            "Try /spots again shortly.")
+            await edit_lookup_response(interaction, content=message, embeds=[])
             return
-    # A fresh /spots lookup may discover a callsign before the scheduled roster
-    # scan or a Discord member-update event; subscribe to future live reports.
-    if reporter.enabled and not set(member_callsigns).issubset(reporter.calls):
-        reception_roster_changed.set()
+        member_callsigns = dict(guild_calls_snapshot[interaction.guild.id])
+    # If the roster changed during this command, the background collector will
+    # pick it up independently; no network fetch occurs in this command.
     await send_command_result(interaction, get_spots, str(hours), member_callsigns)
 
 

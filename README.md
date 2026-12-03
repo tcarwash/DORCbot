@@ -118,13 +118,27 @@ in groups of at most 30 and paced at HamQTH's requested 15-second interval.
 Use `/spots hours:5` to show each callsign's newest spot in the last five hours;
 the default is one hour, and the maximum is 24. Only spotted members appear,
 with Discord display names when known. Longer lists are split into messages.
-PSK Reporter reports are collected continuously and read from SQLite; `/spots`
-does not poll PSK Reporter. HamQTH DX spots are still fetched or cached when
-the command runs, and their rate limit can delay responses. New MQTT
-subscriptions collect reports from that point forward, not retroactively.
-HamQTH returns at most 200 reports per query, so the bot filters timestamps
-locally and retries missing callsigns when a batch is full. Upstream coverage
-is not guaranteed. `/solar` uses NOAA SWPC's public JSON feeds.
+`/spots` reads both HamQTH and PSK Reporter reception data **from SQLite**
+and uses the latest cached Discord callsign roster: it makes no HamQTH or
+Discord member-list request when invoked. The first invocation immediately
+after startup may briefly report that the roster is loading.
+
+HamQTH DX spots are refreshed **in the background every five minutes** by
+default (also promptly when new callsigns are discovered). Its newest report
+per callsign is stored in `hamqth-spots.sqlite3` beside the reminders database,
+in the persistent Docker volume. Only reports from the last 24 hours are
+retained. Requests are batched by 30 callsigns and spaced at least 15 seconds
+apart. HamQTH caps results at 200 per request; the collector splits saturated
+batches to recover quieter callsigns, with a bounded request budget and a
+warning if coverage may be incomplete. Temporary upstream errors do not
+discard the last good spot, and stale/failed refreshes are reported in
+`/spots`. A new installation needs one background refresh to populate its
+initial cache. `HAMQTH_SPOTS_REFRESH_SECONDS` changes the poll interval
+(default 300, minimum 60); `HAMQTH_SPOTS_DB_PATH` overrides the DB path.
+
+PSK Reporter/WSPR reports are collected continuously from MQTT; new
+subscriptions only collect reports from that point forward, not retroactively.
+`/solar` uses NOAA SWPC's public JSON feeds.
 
 ### Live reception reports
 
@@ -134,9 +148,9 @@ reports, keeping the newest report per tracked callsign. The table identifies ea
 transmitting callsigns, not the global feed, over MQTT TLS using one connection.
 The member watch list refreshes at startup and every six hours, or immediately
 after member joins/leaves, display-name edits, and callsign registration updates.
-A `/spots` lookup also triggers an early watch-list refresh if it discovers
-new callsigns. The newest report for each watched sender is persisted in
-`pskreporter.sqlite3` next to the reminder database; reports older than 24
+The same roster powers the PSK Reporter and HamQTH collectors. The newest
+MQTT report for each watched sender is persisted in `pskreporter.sqlite3`
+next to the reminder database; reports older than 24
 hours are pruned. This is a live feed, not a
 historical archive: reports before subscription or during disconnects may be
 missing. Portable suffixes need their exact callsign registered/configured to
@@ -161,7 +175,7 @@ Solar data is refreshed every five minutes and cache statistics are logged.
 
 | Data | Fresh TTL | Extra stale allowance |
 | --- | --- | --- |
-| DX spots | 1 minute | 15 minutes |
+| DX spots | Background refresh every 5 minutes | Last reported spot kept up to 24 hours |
 | Solar flux | 15 minutes | 24 hours |
 | Planetary K index | 5 minutes | 1 hour |
 | DXCC | 7 days | 30 days |
